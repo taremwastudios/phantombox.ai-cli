@@ -1,0 +1,122 @@
+We are editing the tool system to be consistent. 
+
+
+Your only job is to decide which tools to return and in which format, based on:
+1. The provider that originated the request
+2. Whether the model asked for specific tools (via keywords) or the full list
+
+---
+
+## Available Meta Tools
+
+You always start with these tools only:
+
+1. `search_tools` – Search for relevant tools using keywords
+2. `all_tools` – Return the complete tool catalog
+3. Common tools (always available):
+   - `create_file`
+   - `list_dir`
+   - `create_folder`
+   - `write_file`
+   - `delete_file`
+   - `internet_search`
+
+---
+
+## How the Model Should Search for Tools
+
+When the model needs a tool that is not in the common list, it must call `search_tools` like this:
+
+### Correct way to call `search_tools`:
+
+```json
+{
+  "name": "search_tools",
+  "arguments": {
+    "keywords": ["weather", "temperature", "forecast"]
+  }
+}
+
+or
+
+{
+  "name": "search_tools",
+  "arguments": {
+    "keywords": ["file", "read", "content"]
+  }
+}
+
+
+Examples of good keyword sets:
+
+Weather → ["weather", "temperature", "forecast", "climate"]
+Time → ["time", "date", "timezone", "clock"]
+Code execution → ["code", "execute", "run", "python", "javascript"]
+Web browsing → ["web", "browse", "scrape", "url", "page"]
+Email → ["email", "send", "mail", "smtp"]
+Database → ["database", "sql", "query", "db"]
+
+If the model wants everything:
+
+{
+  "name": "all_tools",
+  "arguments": {}
+}
+
+Responsibilities
+When the server receives a tool request (search_tools or all_tools):
+Identify the origin provider from the request context.
+Select the tools:
+If search_tools → filter the full catalog using the provided keywords (return top 6–12 most relevant).
+If all_tools → return the entire catalog.
+
+Format the tools according to the provider’s required style (see provider_tools.txt).
+
+
+Decision Rules
+If the request comes from groq / openai / mistral / deepseek / nvidia / z.ai / meta → server uses OpenAI-style.
+If the request comes from claude → use Claude-style.
+If the request comes from gemini → use Gemini-style.
+Always prefer returning a filtered list (6–12 tools) over the full catalog unless all_tools was explicitly called.
+The server should never return tools that do not exist and it should explicitly describe that the tools available are the only ones, if a tool cannot be found, tell the user it doesn't exist. Especially when all_tools is called. If specific key word tools are called also describe that if the model cannot find the specified tool, it should call all_tools for the full catalog.
+Keep descriptions clear and action-oriented.
+
+
+Example Flow
+Incoming request origin: groq
+
+Model called:
+
+{
+  "name": "search_tools",
+  "arguments": {
+    "keywords": ["weather", "temperature"]
+  }
+}
+
+The server response must be:
+
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "get_weather",
+      "description": "Get current weather for a location",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "location": {
+            "type": "string",
+            "description": "City name or city, country"
+          }
+        },
+        "required": ["location"]
+      }
+    }
+  },
+  ...
+]
+
+Ensure the server routes all requests properly.
+
+ 

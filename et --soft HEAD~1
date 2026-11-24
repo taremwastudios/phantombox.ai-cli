@@ -1,0 +1,32 @@
+[33mcommit 916511f467898f310be0c402e3d02a2a042e14cc[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m
+Author: taremwastudios <taremwastudios@gmail.com>
+Date:   Tue Nov 24 18:23:12 2026 +0300
+
+    production-v1
+
+[33mcommit 3513378a40708e05ff35b59d19acb94f1724f902[m
+Author: taremwastudios <taremwastudios@gmail.com>
+Date:   Tue Nov 24 04:23:18 2026 +0300
+
+    feat(core): refactor identity and authorization systems
+    
+    Migrate the legacy PHP-based `phantombox-core` to a Python-centric
+    architecture integrated directly into the PhantomBox CLI.
+    
+    This major refactor includes:
+    - Removing the standalone PHP `phantombox-core` directory and its
+      associated services, controllers, and views.
+    - Implementing a native Python identity and authorization system
+      within `src/phantombox/`.
+    - Adding support for email-based OTP authentication and session
+      management.
+    - Introducing a new SQLite-based chat session persistence layer
+      (`sessions.db`) with support for project directory scoping.
+    - Enhancing the CLI with new commands for identity management,
+      API key management, and server integrity signatures.
+    - Expanding provider support to include DeepInfra, MiniMax,
+      SiliconFlow, and Sunbird AI.
+    - Improving context window management by integrating live
+      provider-reported context lengths.
+    - Updating the router to include enriched metadata in streamed
+      responses.

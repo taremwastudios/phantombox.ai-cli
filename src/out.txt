@@ -1,0 +1,6 @@
+openai         unique_colours=1
+groq           unique_colours=6
+claude         unique_colours=7
+gemini         unique_colours=4
+openrouter     unique_colours=4
+mistral        unique_colours=7

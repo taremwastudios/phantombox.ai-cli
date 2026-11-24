@@ -1,0 +1,5 @@
+openai_dark.png: size=(256, 256) opaque%=39 alpha med=255 lum min/med/max=255/255/255
+groq.png: size=(256, 256) opaque%=100 alpha med=255 lum min/med/max=115/125/255
+gemini.png: size=(640, 640) opaque%=29 alpha med=255 lum min/med/max=120/122/187
+claude.png: size=(640, 640) opaque%=40 alpha med=255 lum min/med/max=143/144/144
+openrouter.png: size=(640, 640) opaque%=46 alpha med=255 lum min/med/max=209/209/209
