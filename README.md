@@ -1,6 +1,7 @@
 # phantombox.ai-cli
 
-Local-first offline AI runtime.
+AI in a box. 
+Note: This is only for early development reference, many things still do not work as promised or as expected, test carefully. And remember, this version does not merely, for itself prove what PhantomBox is or what it is set to be, so stay tuned.
 
 ## Install
 
