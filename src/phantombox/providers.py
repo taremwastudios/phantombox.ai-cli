@@ -308,6 +308,28 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "api_key_prefix": "",
         "help_url": "https://www.sunbird.ai",
     },
+    "fikracode": {
+        "id": "fikracode",
+        "name": "Fikra Code",
+        "tag": "Fikra",
+        "description": "Kenyan AI gateway with OpenAI-compatible inference for open models",
+        "base_url": "https://api.fikraapi.co.ke/v1",
+        "models_url": "https://api.fikraapi.co.ke/v1/models",
+        "api_type": "openai",
+        "api_key_prefix": "",
+        "help_url": "https://fikraapi.co.ke",
+    },
+    "opassum": {
+        "id": "opassum",
+        "name": "Opassum",
+        "tag": "Opassum",
+        "description": "OpenAI-compatible AI gateway with a live model catalog",
+        "base_url": "https://ai.shub.host/v1",
+        "models_url": "https://ai.shub.host/v1/models",
+        "api_type": "openai",
+        "api_key_prefix": "",
+        "help_url": "https://ai.shub.host",
+    },
 }
 
 # Cache for fetched remote models catalog (in-memory, per process)

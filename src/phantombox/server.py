@@ -1743,9 +1743,10 @@ class PhantomBoxServerHandler(BaseHTTPRequestHandler):
 
             # If client requests executing directly against the server workspace (phantombox-dir),
             # verify that the user is enrolled in the Server Integrity Signature!
-            # Note: Meta tools (search_tools, all_tools) only inspect in-memory tool definitions and do not access files.
+            # Discovery, skill and task-list tools do not access files.
             u_name = user_session.get("username", "")
-            if target_workspace == "server" and tool_name not in ("search_tools", "all_tools"):
+            meta_tools = {"search_tools", "all_tools", "search_skill", "load_skill", "todo"}
+            if target_workspace == "server" and tool_name not in meta_tools:
                 if not is_user_signature_enrolled(u_name):
                     self._send_json(403, {
                         "error": "Signature Integrity Required",
@@ -1767,7 +1768,13 @@ class PhantomBoxServerHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                output = execute_tool(tool_name, tool_args, provider_or_model=provider_origin)
+                output = execute_tool(
+                    tool_name,
+                    tool_args,
+                    provider_or_model=provider_origin,
+                    scope=f"server:{u_name or 'default'}",
+                    include_terminal=False,
+                )
                 self._send_json(200, {
                     "tool": tool_name,
                     "target_workspace": "server",
@@ -1996,11 +2003,12 @@ class PhantomBoxServerHandler(BaseHTTPRequestHandler):
         default_provider = parsed_p["id"] if parsed_p else ("phantombox" if model.startswith("phantombox") else "local")
         default_model_name = parsed_raw_m or model
 
-        # Pass tools in request if provided or fallback to initial formatted tools
+        # Pass tools in request if provided, otherwise start with the small
+        # discovery surface. Providers format the standard schemas internally.
         tools = body.get("tools")
         if tools is None:
-            from phantombox.formatted_tools import get_initial_tools
-            tools = get_initial_tools(provider_or_model=default_provider, include_terminal=False)
+            from phantombox.formatted_tools import get_initial_tool_definitions
+            tools = get_initial_tool_definitions(mode=None, include_terminal=False)
 
         # Workspace target: 'server' (default) means the server executes tool calls
         # against its own workspace (phantombox-dir). 'phone' means the mobile client
@@ -2020,11 +2028,13 @@ class PhantomBoxServerHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
             async def _stream_producer():
+                nonlocal tools
                 actual_provider = default_provider
                 actual_model = default_model_name
                 is_routed = (model.lower().startswith("phantombox") or "router" in model.lower())
                 from phantombox.tool_status import format_tool_status_message
                 from phantombox.tools import execute_tool, check_tool_permission
+                from phantombox.formatted_tools import activate_tools_from_result
 
                 # Conversation state for multi-turn tool loops if model executes tools
                 curr_messages = list(messages)
@@ -2168,9 +2178,13 @@ class PhantomBoxServerHandler(BaseHTTPRequestHandler):
                                 except Exception:
                                     fn_args = {}
 
-                                # 1. Notify app that tool search / execution is starting (e.g. "Searching tools")
-                                is_searching = fn_name in ("search_tools", "all_tools")
-                                pre_msg = "Searching tools" if is_searching else f"Executing {fn_name}"
+                                # 1. Notify app that tool search / execution is starting
+                                is_searching = fn_name in ("search_tools", "all_tools", "search_skill", "load_skill")
+                                pre_msg = (
+                                    "Searching skills" if fn_name in ("search_skill", "load_skill")
+                                    else "Searching tools" if fn_name in ("search_tools", "all_tools")
+                                    else f"Executing {fn_name}"
+                                )
                                 pre_chunk = {
                                     "id": "status-" + secrets.token_hex(6),
                                     "object": "chat.completion.status",
@@ -2198,7 +2212,19 @@ class PhantomBoxServerHandler(BaseHTTPRequestHandler):
                                 if req == "denied":
                                     tool_result = f"Error: Tool execution denied: {reason}"
                                 else:
-                                    tool_result = execute_tool(fn_name, fn_args, provider_or_model=actual_provider)
+                                    tool_result = execute_tool(
+                                        fn_name,
+                                        fn_args,
+                                        provider_or_model=actual_provider,
+                                        scope=f"server:{user_session.get('username', 'default')}",
+                                        include_terminal=False,
+                                    )
+                                    if fn_name in ("search_tools", "all_tools", "search_skill", "load_skill"):
+                                        tools = activate_tools_from_result(
+                                            tools,
+                                            tool_result,
+                                            include_terminal=False,
+                                        )
 
                                 # 2. Notify app that tool executed (e.g. "Created file main.py")
                                 post_msg = format_tool_status_message(fn_name, fn_args)

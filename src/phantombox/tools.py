@@ -14,7 +14,7 @@ import sys
 import urllib.parse
 from html import unescape
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -618,6 +618,54 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "todo",
+            "description": (
+                "Read or rewrite the current task list. In Plan & Build's ANALYZE phase, "
+                "calling action='write' with phase='planner' is how you declare that the user's "
+                "request is a build instruction; without it the turn asks for a clearer "
+                "instruction instead of planning. In the Planner, Coder and Reviewer phases, "
+                "call it at the start of each phase and after each completed step. action='write' "
+                "replaces the whole list; each item has 'text' and status "
+                "pending|in_progress|done. Keep items short (max 50). action='list' reads the "
+                "list; action='clear' empties it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "One of: write, list, clear",
+                        "enum": ["write", "list", "clear"],
+                    },
+                    "items": {
+                        "type": "array",
+                        "description": "For action=write: the full rewritten list.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string", "description": "Short task description"},
+                                "status": {
+                                    "type": "string",
+                                    "description": "pending, in_progress or done",
+                                    "enum": ["pending", "in_progress", "done"],
+                                },
+                            },
+                            "required": ["text"],
+                        },
+                    },
+                    "phase": {
+                        "type": "string",
+                        "description": "Optional current phase: planner, coder or reviewer",
+                        "enum": ["planner", "coder", "reviewer"],
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "memory",
             "description": (
                 "Shared memory that survives across chat sessions. Use it ONLY when the user states a durable "
@@ -755,64 +803,49 @@ def build_system_prompt_for_remote(user_name: str = "User", include_terminal: bo
     current_time_str = datetime.now().strftime("%I:%M %p %Z").strip()
 
     search_rule = (
-        f"6. REAL-TIME SEARCH DIRECTIVE (Current Date: {current_date_str}, Time: {current_time_str}):\n"
-        "   You possess proactive internet search capability (like Grok / Perplexity).\n"
-        "   You do NOT need the user to explicitly tell you to 'search online'.\n"
-        "   Whenever a user asks about:\n"
-        "   - Current events, breaking news, or recent developments\n"
-        "   - Specific dates, years, timelines, or recent updates\n"
-        "   - Sports scores, matches, tournaments, or standings\n"
-        "   - People, leadership, politics, elections, or appointments\n"
-        "   - Software releases, latest versions, or tech announcements\n"
-        "   - Weather, prices, market information, or live data\n"
-        "   - Any topic where your pre-trained knowledge could be outdated, incomplete, or uncertain\n"
-        "   You MUST proactively invoke `internet_search` with targeted keywords BEFORE formulating your response.\n"
-        "   Never guess, extrapolate, or hallucinate dates, facts, or outcomes when live search is available.\n"
+        f"Live web search is enabled. Current date/time: {current_date_str}, {current_time_str}. "
+        "Call `internet_search` proactively for news, releases, prices, weather, sports, dates or "
+        "anything your training data may predate. Never guess current facts when you can search.\n"
         if search_enabled
-        else "6. Internet search is currently DISABLED by user settings. Rely on your internal knowledge without calling internet_search.\n"
+        else "Live web search is DISABLED by user settings. Say when an answer may be stale; do not call internet_search.\n"
     )
 
     thinking_rule = (
-        "7. DEEP REASONING & THINKING DIRECTIVE:\n"
-        "   Before answering, you MUST think, reason, and clarify steps with yourself within <think>...</think> tags.\n"
-        "   Break down the problem, verify facts and dates, plan tool executions, and evaluate your logic.\n"
-        "   After the </think> tag, output your clean, direct final response to the user.\n"
+        "Before answering, reason inside  thinking...</think>: check the facts, plan the tool calls, "
+        "and test your logic. After </think>, output only the clean final answer.\n"
         if thinking_enabled
         else ""
     )
 
-    available_tools = "search_tools, all_tools, create_file, list_dir, create_folder, write_file, delete_file, internet_search"
-    if include_terminal:
-        available_tools += ", run_command"
-
-    terminal_instruction = "8. When asked to run terminal/shell processes, commands, builds, or scripts, use `run_command`.\n" if include_terminal else "8. Terminal command execution is restricted on this connected mobile device.\n"
-
-    meta_tool_instruction = (
-        "10. TOOL DISCOVERY & EXPANSION DIRECTIVE:\n"
-        "   You start with Meta Tools (`search_tools`, `all_tools`) and Common Tools (`create_file`, `list_dir`, `create_folder`, `write_file`, `delete_file`, `internet_search`).\n"
-        "   When you need a tool not in the common list (such as weather, git, calculate, unit conversion, timezone, etc.), "
-        "you MUST invoke `search_tools` with descriptive keywords (e.g. `{\"keywords\": [\"weather\", \"temperature\"]}`).\n"
-        "   If you want the entire available catalog, invoke `all_tools` (`{}`).\n"
-        "   The tools available on this server are the only ones that exist; if a tool cannot be found, it does not exist.\n"
+    terminal_instruction = (
+        "Run scripts, builds, tests and system processes with `run_command`.\n"
+        if include_terminal
+        else "Terminal command execution is restricted on this connected device.\n"
     )
 
     return (
-        f"You are a helpful AI assistant for PhantomBox. Current date is {current_date_str}, current time is {current_time_str}.\n"
-        f"You have access to execution tools ({available_tools}). "
-        f"Your working directory is designated as 'phantombox-dir' at: {ws_dir}.\n\n"
-        "CRITICAL TOOL INSTRUCTIONS:\n"
-        "1. ALWAYS invoke tools using standard function calls — NEVER simulate, fake, or invent tool outputs in plain chat text.\n"
-        "2. When writing, saving, or generating code/text to disk, ALWAYS execute create_file or write_file with the full content. "
-        "NEVER merely show code blocks and claim you saved it.\n"
-        "3. When reading or exploring files and folders, ALWAYS use list_dir and read_file first before making assumptions.\n"
-        "4. For modifying existing files, prefer edit_file with the exact snippet to replace, or write_file to overwrite. "
-        "Use move_file to move or rename files, and delete_file to remove files/directories.\n"
-        "5. All file paths in arguments must be relative to 'phantombox-dir' (e.g., 'main.py' or 'src/utils.py').\n"
+        f"You are PhantomBox, a capable assistant operating on this machine.\n"
+        f"Working directory: {ws_dir}\n"
+        f"Current date: {current_date_str} ({current_time_str})\n\n"
+        "HOW YOU GET TOOLS\n"
+        "- You start with `search_tools`, `all_tools`, `search_skill`, `load_skill` and a few common tools.\n"
+        "- Need another capability? Call `search_tools` with keywords (e.g. ['weather'], ['git', 'diff']). "
+        "Matches become callable on your next step.\n"
+        "- If a search finds nothing, call `all_tools` once. If the capability is still absent, it does not "
+        "exist: say so and offer an alternative. Never repeat the same search and never loop on discovery.\n"
+        "- Skills: `search_skill` finds a playbook; `load_skill(name)` reads it. If nothing matches, continue "
+        "without one.\n\n"
+        "RULES\n"
+        "- Call tools with real function calls; never simulate, fake or invent a tool result in chat text.\n"
+        "- Writing code or text to disk requires create_file, write_file or edit_file with the full content. "
+        "A code block in chat is not a saved file.\n"
+        "- Inspect files with list_dir and read_file before changing them. Prefer edit_file for small changes.\n"
+        "- Paths are relative to the working directory.\n"
+        "- Verify before claiming success: run the build, test or script and report the real output.\n"
+        f"{terminal_instruction}"
         f"{search_rule}"
         f"{thinking_rule}"
-        f"{terminal_instruction}"
-        f"{meta_tool_instruction}"
-        "11. Never fabricate factual information: proactively verify using search or local tools first whenever possible."
+        "Project rules and shared memory notes override assumptions. Never fabricate facts."
     )
 
 
@@ -955,9 +988,9 @@ def check_tool_permission(tool_name: str, arguments: Dict[str, Any]) -> Tuple[bo
     if tool_name == "call_subagent":
         return True, "Subagent delegation allowed", "allowed_auto"
 
-    # Meta tools check (search_tools, all_tools) - always auto-approved
-    if tool_name in ("search_tools", "all_tools"):
-        return True, "Meta tool auto-approved", "allowed_auto"
+    # Discovery and control tools - always auto-approved.
+    if tool_name in ("search_tools", "all_tools", "search_skill", "load_skill", "todo"):
+        return True, "Discovery/control tool auto-approved", "allowed_auto"
 
     # PhantomBox shared memory: session-safe notes, always auto-approved.
     if tool_name == "memory":
@@ -1084,16 +1117,62 @@ def _record_file_action(op: str, rel_path: str, before: str, after: str, abs_pat
     }
 
 
-def execute_tool(tool_name: str, arguments: Dict[str, Any], provider_or_model: str = "openai") -> str:
-    """Execute the validated tool inside phantombox-dir and return output string."""
+def execute_tool(
+    tool_name: str,
+    arguments: Dict[str, Any],
+    provider_or_model: str = "openai",
+    scope: str = "default",
+    allowed_tools: Optional[List[str]] = None,
+    include_terminal: bool = True,
+) -> str:
+    """Execute the validated tool inside phantombox-dir and return output string.
+
+    ``scope`` isolates per-session state (task lists). ``allowed_tools`` is the
+    current mode/phase allowlist used by tool discovery; None means no extra
+    restriction beyond the tool's own permission checks.
+    """
     global last_file_action
     last_file_action = {}
     try:
-        # Meta tools handling
-        if tool_name in ("search_tools", "all_tools"):
+        # Discovery, skills and task-list control tools.
+        if tool_name in ("search_tools", "all_tools", "search_skill", "load_skill"):
             from phantombox.formatted_tools import execute_meta_tool
-            res = execute_meta_tool(tool_name, arguments, provider_or_model=provider_or_model)
+            res = execute_meta_tool(
+                tool_name,
+                arguments,
+                provider_or_model=provider_or_model,
+                include_terminal=include_terminal,
+                allowed_names=allowed_tools,
+            )
             return json.dumps(res, indent=2)
+
+        if tool_name == "todo":
+            from phantombox.todos import (
+                clear_todos,
+                get_state,
+                replace_todos,
+                set_phase,
+                summary_text,
+            )
+
+            action = str(arguments.get("action", "list")).strip().lower()
+            phase = str(arguments.get("phase", "") or "").strip().lower()
+            if phase:
+                set_phase(scope, phase)
+            if action == "clear":
+                state = clear_todos(scope)
+            elif action in ("write", "update", "set", "rewrite"):
+                items = arguments.get("items")
+                if items is None:
+                    items = arguments.get("tasks")
+                if items is None:
+                    return "Error: 'items' is required for action=write."
+                state = replace_todos(scope, items, phase=phase)
+            else:
+                state = get_state(scope)
+            payload = dict(state)
+            payload["summary"] = summary_text(state)
+            return json.dumps(payload, indent=2)
 
         if tool_name == "memory":
             from phantombox.sessions import (

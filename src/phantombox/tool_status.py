@@ -10,6 +10,22 @@ def format_tool_status_message(tool_name: str, arguments: Dict[str, Any]) -> str
     if clean_name in ("search_tools", "all_tools"):
         return "Searching tools"
 
+    if clean_name == "search_skill":
+        return "Searching skills"
+
+    if clean_name == "load_skill":
+        skill = arguments.get("name") or "skill"
+        return f"Loaded skill {skill}"
+
+    if clean_name == "todo":
+        action = str(arguments.get("action") or "list").lower()
+        if action == "write":
+            items = arguments.get("items") or []
+            return f"Updated task list ({len(items)} items)" if isinstance(items, list) else "Updated task list"
+        if action == "clear":
+            return "Cleared task list"
+        return "Read task list"
+
     if clean_name == "create_file":
         path = arguments.get("path") or "file"
         return f"Created file {path}"

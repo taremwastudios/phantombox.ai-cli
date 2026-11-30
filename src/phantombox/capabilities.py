@@ -23,7 +23,8 @@ from phantombox.providers import get_provider
 
 # ---------------------------------------------------------------------------
 # Provider-level defaults: (default, deny_patterns, allow_patterns)
-#   default = None  -> provider does not advertise tool support; assume no
+#   default = None  -> provider does not advertise tool support; callers may
+#                     still try tools and retry without them on rejection
 #   default = True  -> most models on this endpoint support tools
 # deny wins over allow; unknown model ids on a True provider stay True.
 # ---------------------------------------------------------------------------
@@ -32,6 +33,16 @@ PROVIDER_TOOL_DEFAULTS: Dict[str, Dict[str, Any]] = {
         # OpenRouter fronts many vendors; most modern chat models support tools.
         "default": True,
         "deny": (),
+    },
+    "opassum": {
+        # OpenAI-compatible gateway (ai.shub.host); chat models call tools natively.
+        "default": True,
+        "deny": (r"embed", r"tts", r"whisper"),
+    },
+    "fikracode": {
+        # OpenAI-compatible gateway (api.fikraapi.co.ke); chat models call tools natively.
+        "default": True,
+        "deny": (r"embed", r"tts", r"whisper"),
     },
     "groq": {
         "default": True,

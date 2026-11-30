@@ -66,8 +66,13 @@ from phantombox.provider_icons import (
 from phantombox.tools import (
     check_tool_permission,
     execute_tool,
-    get_tool_definitions,
 )
+from phantombox.formatted_tools import (
+    META_TOOL_NAMES,
+    activate_tools_from_result,
+    get_initial_tool_definitions,
+)
+from phantombox import todos as todo_store
 from phantombox.context import (
     check_context_limit,
     estimate_tokens_from_messages,
@@ -88,6 +93,26 @@ from phantombox.providers import (
 )
 
 from phantombox import branding
+from phantombox.modes import (
+    BENCH_LABELS,
+    BUILD_PHASE_ORDER,
+    BUILD_PHASE_PROMPTS,
+    DEFAULT_MODE,
+    MODES,
+    MODE_ORDER,
+    MODE_THRESHOLD,
+    build_model_rating,
+    build_system_prompt,
+    filter_models_for_mode,
+    filter_tools_for_mode,
+    mode_info,
+    mode_score_suffix,
+    mode_tool_summary,
+    model_qualifies,
+    normalize_mode,
+    phase_allowed_tools,
+    phase_label,
+)
 
 # Interactive commands (/server scan, sign-in…) wait inside
 # _await_prompt_answer for the line the user types next. A line typed while the
@@ -424,6 +449,10 @@ class ModelPickerModal(ModalScreen[str | None]):
         if choice_id == "__back__":
             self._render_providers_view()
             return
+        # Placeholder row shown when every model of a provider was gated out by
+        # the active mode. It is informational only.
+        if choice_id.endswith("__none__"):
+            return
         if choice_id.startswith("direct:"):
             self.dismiss(choice_id.replace("direct:", ""))
             return
@@ -527,6 +556,206 @@ class RecentModelsModal(ModalScreen[str | None]):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(str(event.option.id))
+
+
+class ModePickerModal(ModalScreen[str | None]):
+    """Toggle the task mode; each mode gates which models may be selected."""
+
+    DEFAULT_CSS = """
+    ModePickerModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+
+    #mode-picker-card {
+        width: 74;
+        height: auto;
+        max-height: 22;
+        background: #0d1117;
+        border: none;
+        padding: 1 2;
+    }
+
+    #mode-picker-title {
+        color: #58a6ff;
+        text-style: bold;
+        text-align: center;
+        padding: 0 0 1 0;
+    }
+
+    #mode-picker-list {
+        background: transparent;
+        border: none;
+        height: auto;
+        max-height: 12;
+    }
+
+    #mode-picker-list > .option-list--option {
+        background: #161b22;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+
+    #mode-picker-list > .option-list--option-highlighted {
+        background: #21262d;
+    }
+
+    #mode-picker-help {
+        color: #6e7681;
+        text-align: center;
+        padding: 1 0 0 0;
+    }
+    """
+
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+        ("enter", "select_current", "Select"),
+    ]
+
+    def __init__(self, current_mode: str = DEFAULT_MODE):
+        super().__init__()
+        self.current_mode = normalize_mode(current_mode)
+
+    def compose(self) -> ComposeResult:
+        with Container(id="mode-picker-card"):
+            yield Static("Task Mode", id="mode-picker-title")
+            ol = OptionList(id="mode-picker-list")
+            for mid in MODE_ORDER:
+                info = MODES[mid]
+                bench = info.get("bench")
+                if mid == "build":
+                    gate = " · any model · tagged by SWE/Pro score"
+                elif bench:
+                    gate = f" · needs {('SWE' if bench == 'swe' else 'Pro')} \u2265 {MODE_THRESHOLD:g}%"
+                else:
+                    gate = " · any model"
+                curr = " [bold green]CURRENT[/]" if mid == self.current_mode else ""
+                ol.add_option(
+                    Option(
+                        f"[bold]{info['label']}[/bold][dim] · {info['blurb']}{gate}[/dim]{curr}",
+                        id=mid,
+                    )
+                )
+            yield ol
+            yield Static(
+                "Enter / Click: switch mode  \u2022  Esc: close",
+                id="mode-picker-help",
+            )
+
+    def on_mount(self) -> None:
+        try:
+            ol = self.query_one("#mode-picker-list", OptionList)
+            idx = MODE_ORDER.index(self.current_mode) if self.current_mode in MODE_ORDER else 0
+            ol.highlighted = idx
+            ol.focus()
+        except Exception:
+            pass
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_select_current(self) -> None:
+        ol = self.query_one("#mode-picker-list", OptionList)
+        if ol.highlighted is not None and ol.highlighted < ol.option_count:
+            self.dismiss(str(ol.get_option_at_index(ol.highlighted).id))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(str(event.option.id))
+
+
+class TodoListModal(ModalScreen[None]):
+    """Read-only view of the current Plan & Build task list."""
+
+    DEFAULT_CSS = """
+    TodoListModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+
+    #todo-list-card {
+        width: 78;
+        height: auto;
+        max-height: 24;
+        background: #0d1117;
+        border: round #30363d;
+        padding: 1 2;
+    }
+
+    #todo-list-title {
+        color: #58a6ff;
+        text-style: bold;
+        text-align: center;
+        padding: 0 0 1 0;
+    }
+
+    #todo-list-progress {
+        color: #8b949e;
+        text-align: center;
+        padding: 0 0 1 0;
+    }
+
+    #todo-list-scroll {
+        height: auto;
+        max-height: 18;
+    }
+
+    .todo-list-row {
+        height: auto;
+        padding: 0;
+    }
+
+    #todo-list-help {
+        color: #6e7681;
+        text-align: center;
+        padding: 1 0 0 0;
+    }
+    """
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, items: list[dict], phase: str = "", theme_color: str = "#f97316") -> None:
+        super().__init__()
+        self.items = list(items or [])
+        self.phase = phase or ""
+        self.theme_color = theme_color
+
+    def compose(self) -> ComposeResult:
+        import rich.markup
+
+        done = sum(1 for item in self.items if item.get("status") == "done")
+        total = len(self.items)
+        circle = todo_store.progress_circle(done, total)
+        label = phase_label(self.phase) or "Build"
+        with Container(id="todo-list-card"):
+            yield Static("Task List", id="todo-list-title")
+            yield Static(
+                f"{label} phase · {done}/{total} done {circle}",
+                id="todo-list-progress",
+            )
+            with VerticalScroll(id="todo-list-scroll"):
+                if not self.items:
+                    yield Static(
+                        "[#6e7681]No tasks yet. The model rewrites the list at the start of each phase.[/#6e7681]",
+                        classes="todo-list-row",
+                    )
+                icons = {"done": "●", "in_progress": "◐", "pending": "○"}
+                colors = {"done": "#3fb950", "in_progress": "#eab308", "pending": "#6e7681"}
+                for index, item in enumerate(self.items, 1):
+                    status = str(item.get("status") or "pending")
+                    icon = icons.get(status, "○")
+                    color = colors.get(status, "#6e7681")
+                    text = rich.markup.escape(str(item.get("text") or ""))
+                    yield Static(
+                        f"[{color}]{icon}[/{color}] {index}. {text} [#6e7681]({status})[/#6e7681]",
+                        classes="todo-list-row",
+                    )
+            yield Static("Esc / Click: close", id="todo-list-help")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_click(self, event: events.Click) -> None:
+        self.dismiss(None)
 
 
 class SessionInputModal(ModalScreen[str | None]):
@@ -668,7 +897,7 @@ class SessionActionChoiceModal(ModalScreen[str | None]):
             ol.add_option(Option("✎  Rename Session Title", id="rename"))
             ol.add_option(Option("📁  Set Attached Project Directory", id="set_dir"))
             ol.add_option(Option("📝  Edit Rules File (.phantombox/rules.md)", id="edit_rules"))
-            ol.add_option(Option("✖  Delete Session", id="delete"))
+            ol.add_option(Option("[#f85149]✖[/#f85149]  Delete Session", id="delete"))
             yield ol
             yield Static("Enter / Click: Select  •  Esc: Back", id="session-action-help")
 
@@ -1610,13 +1839,13 @@ class SettingsModal(ModalScreen[None]):
 
 
 def format_assistant_markdown(text: str) -> str:
-    """Format assistant reply, styling <think>...</think> reasoning blocks cleanly."""
-    if "<think>" not in text:
+    """Format assistant reply, styling  thinking...</think> reasoning blocks cleanly."""
+    if " thinking" not in text:
         return text
 
     if "</think>" in text:
         parts = text.split("</think>", 1)
-        think_part = parts[0].replace("<think>", "").strip()
+        think_part = parts[0].replace(" thinking", "").strip()
         answer_part = parts[1].strip()
         if think_part:
             lines = [f"> *{line}*" if line.strip() else ">" for line in think_part.splitlines()]
@@ -1627,9 +1856,28 @@ def format_assistant_markdown(text: str) -> str:
         return answer_part
     else:
         # Currently in active thinking stream
-        think_part = text.replace("<think>", "").strip()
+        think_part = text.replace(" thinking", "").strip()
         lines = [f"> *{line}*" if line.strip() else ">" for line in think_part.splitlines()]
         return "**Thinking...**\n" + "\n".join(lines)
+
+
+_TOOLS_UNAVAILABLE_NOTE = (
+    "TOOLS UNAVAILABLE THIS TURN: the selected model cannot call tools. "
+    "Do not write tool-call syntax, JSON tool calls or `<tool_call>` blocks, and do "
+    "not pretend to read files, run commands or search. Answer in prose and state "
+    "plainly what you cannot inspect."
+)
+
+
+def _looks_like_tool_payload_error(exc: Exception) -> bool:
+    """True when an API error likely means the endpoint rejected tool schemas."""
+    message = str(exc).lower()
+    mentions_tools = "tool" in message or "function" in message
+    rejected = any(
+        token in message
+        for token in ("400", "422", "invalid", "unsupported", "not supported", "bad request")
+    )
+    return mentions_tools and rejected
 
 
 class SuggestionChip(Static):
@@ -1743,7 +1991,12 @@ class ToolActionCard(Container):
 
 
 class ChatMessage(Container):
-    """A chat message widget supporting user, assistant, system, and tool roles."""
+    """A chat message widget supporting user, assistant, system, and tool roles.
+
+    Assistant bodies are rendered as Markdown, so callers must never pass Rich
+    markup (e.g. ``[dim]...[/dim]``) as assistant content: it would appear
+    literally in the chat. System bodies are the only ones that accept markup.
+    """
 
     def __init__(
         self,
@@ -1831,6 +2084,16 @@ class ChatMessage(Container):
                     body.update(Text(new_content))
             else:
                 body.update(Text(new_content))
+
+
+class ChatLog(VerticalScroll):
+    """Plain chronological conversation log.
+
+    Messages are appended oldest-first and scroll in normal container flow.
+    There is deliberately no pinning, offsetting or re-sizing of user messages
+    here: a message is drawn exactly where it was appended, in live chat and in
+    loaded history alike.
+    """
 
 
 class SuggestionsRow(Container):
@@ -2093,6 +2356,33 @@ class PhantomChat(App):
         text-style: underline bold;
     }
 
+    .box-mode-tag {
+        color: #58a6ff;
+        text-style: bold;
+        margin-left: 1;
+    }
+
+    .box-mode-tag:hover {
+        text-style: underline bold;
+    }
+
+    .box-tasks-tag {
+        color: #8b949e;
+        text-style: bold;
+        margin-left: 1;
+    }
+
+    .box-tasks-tag:hover {
+        text-style: underline bold;
+        color: #e6edf3;
+    }
+
+    .phase-label {
+        color: #58a6ff;
+        text-style: bold;
+        padding: 1 0 0 0;
+    }
+
     /* Top Navigation Bar: + New session, toggle arrow, active session & project */
     #top-nav-bar {
         width: 100%;
@@ -2143,6 +2433,14 @@ class PhantomChat(App):
     .box-context-tag {
         text-style: bold;
         margin-left: 1;
+    }
+
+    .box-rating-tag {
+        display: none;
+        height: 1;
+        margin-left: 1;
+        padding: 0 1;
+        text-style: bold;
     }
 
     .box-footer-spacer {
@@ -2378,19 +2676,41 @@ class PhantomChat(App):
             return
         if self._is_generating:
             self._stop_requested = True
+            # Clean up all streaming UI elements
             if self._current_thinking_container:
                 try:
                     self._current_thinking_container.remove()
                 except Exception:
                     pass
                 self._current_thinking_container = None
+            if self._current_assistant_msg:
+                try:
+                    self._current_assistant_msg.remove()
+                except Exception:
+                    pass
+                self._current_assistant_msg = None
+            if self._stream_spinner:
+                try:
+                    self._stream_spinner.remove()
+                except Exception:
+                    pass
+                self._stream_spinner = None
+            # The user message is part of the conversation log and must stay
+            # there; only the per-turn bookkeeping is cleared here.
+            self._pinned_user_msg = None
             self._is_generating = False
             self.run_worker(self._add_system_message("[bold yellow]Generation stopped by user.[/bold yellow]"))
 
-    def _build_system_prompt(self) -> str:
+    def _build_prompt_blocks(self) -> Dict[str, str]:
+        """Environment blocks injected into the active mode's own prompt.
+
+        The mode owns the persona and the tool contract; these helpers only
+        describe the surroundings (clock, search, subagents, memory, rules).
+        A mode that does not request a block never sees it, so Learn never
+        advertises a search tool it does not have.
+        """
         from datetime import datetime
 
-        ws_dir = str(get_workspace_dir())
         cfg = load_config()
         search_enabled = cfg.get("enable_internet_search", True)
         thinking_enabled = cfg.get("enable_thinking", False)
@@ -2399,67 +2719,56 @@ class PhantomChat(App):
         current_time_str = now_dt.strftime("%I:%M:%S %p")
         tz_str = now_dt.astimezone().tzname() or "Local"
 
-        # Subagent list injection so models know exactly which subagents are available
         from phantombox.subagents import list_subagents
+
         active_subagents = list_subagents()
         if active_subagents:
             subagent_items = []
-            for nick, info in active_subagents.items():
-                role = info.get("role", "Helper")
-                scripts = ", ".join(info.get("scripts", [])) if info.get("scripts") else "general"
-                subagent_items.append(f"     * '{nick}' (Role: {role}, Capabilities: {scripts})")
-            subagents_rule = (
-                "9. SUBAGENTS DELEGATION DIRECTIVE:\n"
-                "   The user has configured the following active subagents:\n"
+            for nick, s_info in active_subagents.items():
+                role = s_info.get("role", "Helper")
+                scripts = ", ".join(s_info.get("scripts", [])) if s_info.get("scripts") else "general"
+                subagent_items.append(f"- `{nick}` (role: {role}; capabilities: {scripts})")
+            subagents_block = (
+                "SUBAGENTS\n"
+                "Delegate a self-contained sub-task with `call_subagent(nickname, task)`.\n"
                 + "\n".join(subagent_items) + "\n"
-                "   CRITICAL SUBAGENT INSTRUCTIONS:\n"
-                "   - You MUST call subagents ONLY using one of the exact nicknames listed above.\n"
-                "   - NEVER invent or hallucinate new subagent nicknames that are not in the list.\n"
-                "   - When delegating background coding, code audits, terminal jobs, file operations, or research, call `call_subagent(nickname, task)`.\n"
+                "Use one of these exact nicknames; never invent one. Delegate only work you do "
+                "not need to do inline yourself.\n"
             )
         else:
-            subagents_rule = (
-                "9. SUBAGENTS DIRECTIVE:\n"
-                "   There are currently NO subagents registered on this machine.\n"
-                "   Do NOT attempt to invent or call any subagents until the user sets them up using `/subagents setup <nickname> <model>`.\n"
+            subagents_block = (
+                "SUBAGENTS\n"
+                "No subagents are registered on this machine. Do not call `call_subagent`; the "
+                "user can set one up with `/subagents setup <nickname> <model>`.\n"
             )
 
-        search_rule = (
-            f"6. REAL-TIME SEARCH & CURRENT DATETIME DIRECTIVE:\n"
-            f"   - Current Host Date: {current_date_str}\n"
-            f"   - Current Host Time: {current_time_str} ({tz_str})\n"
-            "   IMPORTANT: You ALREADY know the current date, time, and day of week from the host system above.\n"
-            "   When the user asks for the current date, current time, or today's date, ALWAYS answer directly using this host information.\n"
-            "   Do NOT call internet_search, run_command, or any external tool for date or time queries.\n"
-            "   You possess proactive internet search capability for live web information.\n"
-            "   Whenever a user asks about:\n"
-            "   - Current events, breaking news, or recent developments\n"
-            "   - Sports scores, matches, tournaments, or standings\n"
-            "   - People, leadership, politics, elections, or appointments\n"
-            "   - Software releases, latest versions, or tech announcements\n"
-            "   - Weather, prices, market information, or live data\n"
-            "   - Any topic where your pre-trained knowledge could be outdated, incomplete, or uncertain\n"
-            "   You MUST proactively invoke `internet_search` with targeted keywords BEFORE formulating your response.\n"
-            "   Never guess, extrapolate, or hallucinate facts or outcomes when live search is available.\n"
-            if search_enabled
-            else (
-                f"6. CURRENT DATETIME:\n"
-                f"   Current Host Date: {current_date_str}, Time: {current_time_str} ({tz_str}).\n"
-                "   Internet search is currently DISABLED by user settings. Rely on your internal knowledge.\n"
+        if search_enabled:
+            search_block = (
+                "LIVE WEB SEARCH\n"
+                f"The host clock says {current_date_str}, {current_time_str} ({tz_str}). Answer "
+                "date/time questions from that clock; do not search for them.\n"
+                "- For anything that changes with time - releases, prices, news, standings, 'the "
+                "latest' - call `internet_search` before answering instead of guessing.\n"
+                "- Never fabricate a fact or a source. If the search returns nothing useful, say so.\n"
             )
-        )
+        else:
+            search_block = (
+                "LIVE WEB SEARCH\n"
+                f"The host clock says {current_date_str}, {current_time_str} ({tz_str}). Answer "
+                "date/time questions from that clock. Internet search is disabled in settings, so "
+                "`internet_search` is not available: say plainly when an answer may be stale rather "
+                "than inventing current facts.\n"
+            )
 
-        thinking_rule = (
-            "7. DEEP REASONING & THINKING DIRECTIVE:\n"
-            "   Before answering, you MUST think, reason, and clarify steps with yourself within <think>...</think> tags.\n"
-            "   Break down the problem, verify facts and dates, plan tool executions, and evaluate your logic.\n"
-            "   After the </think> tag, output your clean, direct final response to the user.\n"
+        thinking_block = (
+            "REASONING\n"
+            "Before answering, think the problem through inside  thinking...</think>: check the "
+            "facts, plan the tool calls, and test your logic. After </think>, output only the "
+            "clean final answer.\n"
             if thinking_enabled
             else ""
         )
 
-        # Project rules file: one per working directory, created on first open,
-        # injected into every prompt so its instructions stay in force.
         rules_text = ""
         try:
             from phantombox.rules import read_rules
@@ -2468,42 +2777,54 @@ class PhantomChat(App):
         except Exception:
             rules_text = ""
         rules_block = (
-            "11. PROJECT RULES (from .phantombox/rules.md — obey these on every prompt):\n"
+            "PROJECT RULES (from .phantombox/rules.md - obey these on every prompt):\n"
             "<project_rules>\n"
             f"{rules_text}\n"
-            "</project_rules>\n\n"
+            "</project_rules>\n"
             if rules_text
             else ""
         )
 
         memory_block = (
-            "12. SHARED MEMORY DIRECTIVE:\n"
-            "   You have a `memory` tool holding short notes that survive across sessions (user preferences, "
-            "prior decisions, project facts). Call `memory(action='list')` when earlier context could help, "
-            "and `memory(action='add', ...)` only when the user states a durable preference, asks you to "
-            "remember something, or a fact will matter later. Keep notes short and self-contained; never "
-            "store secrets or API keys. Rules in the project rules file override memory notes.\n"
+            "SHARED MEMORY\n"
+            "`memory` holds short notes that survive across sessions. Call `memory(action='list')` "
+            "when earlier context could help, and `memory(action='add', ...)` only for a durable "
+            "preference, decision or project fact. Never store secrets or API keys; project rules "
+            "override memory notes.\n"
         )
 
-        return (
-            "You are a helpful assistant with a comprehensive toolset for file operations, code execution, web access, and system tasks. "
-            "All available tools are declared in the function calling schema sent with this request — you do not need to memorize them. "
-            f"Your working directory is assigned at: {ws_dir}.\n\n"
-            "CRITICAL TOOL INSTRUCTIONS (You MUST strictly follow these rules):\n"
-            "1. ALWAYS invoke tools using standard function calls — NEVER simulate, fake, or invent tool outputs in plain chat text.\n"
-            "2. When writing, saving, or generating code/text to disk, ALWAYS execute create_file or write_file with the full content. "
-            "NEVER merely show code blocks and claim you saved it.\n"
-            "3. When reading or exploring files and folders, ALWAYS use list_dir and read_file first before making assumptions.\n"
-            "4. For modifying existing files, prefer edit_file with the exact snippet to replace, or write_file to overwrite. "
-            "Use move_file to move or rename files, and delete_file to remove files/directories.\n"
-            "5. All file paths in arguments must be relative to the assigned working directory (e.g., 'main.py' or 'src/utils.py').\n"
-            f"{search_rule}"
-            f"{thinking_rule}"
-            "8. When asked to run terminal/shell processes, commands, builds, or scripts, use `run_command` with the exact shell command to execute in the working directory.\n"
-            f"{subagents_rule}"
-            "10. Never fabricate factual information: proactively verify using search or local tools first whenever possible.\n"
-            f"{rules_block}"
-            f"{memory_block}"
+        return {
+            "date": current_date_str,
+            "time": f"{current_time_str} {tz_str}",
+            "search": search_block,
+            "thinking": thinking_block,
+            "subagents": subagents_block,
+            "memory": memory_block,
+            "rules": rules_block,
+        }
+
+    def _build_system_prompt(self) -> str:
+        """Render the active mode's system prompt with live environment blocks.
+
+        Every mode has its own persona and tool contract (see phantombox.modes);
+        a mode is a job description, not a toggle on one generic assistant.
+        """
+        blocks = self._build_prompt_blocks()
+
+        def block(key: str) -> str:
+            value = blocks[key]
+            return f"\n{value}" if value else ""
+
+        return build_system_prompt(
+            self.mode,
+            workspace=str(get_workspace_dir()),
+            date=blocks["date"],
+            time=blocks["time"],
+            rules=block("rules"),
+            search=block("search"),
+            thinking=block("thinking"),
+            subagents=block("subagents"),
+            memory=block("memory"),
         )
 
     def _sync_system_prompt(self) -> None:
@@ -2526,6 +2847,19 @@ class PhantomChat(App):
         self.theme_color = cfg.get("theme_color", "#f97316")
         self.user_color = cfg.get("user_color", "#58a6ff")
         self.assistant_color = cfg.get("assistant_color", "#f97316")
+
+        # Task mode (chat / learn / build / ask / debug / review). Chat and Ask
+        # are ungated; the rest gate which models may be selected.
+        self.mode: str = normalize_mode(cfg.get("mode", DEFAULT_MODE))
+
+        # Plan & Build turn state. The task list is per session; the phase and
+        # discovered tools live for one turn only.
+        self.todos: list[dict] = []
+        self._build_phase: str = ""
+        self._turn_tool_defs: list[dict] = []
+        self._search_signatures: set[str] = set()
+        self._all_tools_used: bool = False
+        self._skill_search_signatures: set[str] = set()
 
         # Subagents active in this session
         self.session_subagent: Optional[str] = None
@@ -2558,6 +2892,9 @@ class PhantomChat(App):
         self._is_generating: bool = False
         self._stop_requested: bool = False
         self._current_thinking_container: Optional[Container] = None
+        self._current_assistant_msg: Optional[ChatMessage] = None
+        self._pinned_user_msg: Optional[ChatMessage] = None
+        self._stream_spinner: Optional[SpinnerThinking] = None
 
         # Most recent sent messages, shared by both prompt boxes for ↑/↓ recall.
         self._prompt_history: List[str] = []
@@ -2579,6 +2916,10 @@ class PhantomChat(App):
         # Settings such as permission mode, search/thinking and path scopes are
         # stored per session; tell the config layer which session is active.
         # (will be called when session is created)
+        try:
+            self._restore_todos_for_scope()
+        except Exception:
+            pass
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top-nav-bar"):
@@ -2602,14 +2943,16 @@ class PhantomChat(App):
                     with Horizontal(id="welcome-box-footer"):
                         yield Label(format_model_display_name(self.model_name), id="welcome-model-tag", classes="box-model-tag")
                         yield Label("", id="welcome-context-tag", classes="box-context-tag")
+                        yield Label("", id="welcome-rating-tag", classes="box-rating-tag")
                         yield Static(classes="box-footer-spacer")
-                        yield Label("enter send · shift+enter newline · ↑↓ history", classes="box-hint-tag")
+                        yield Label("", id="welcome-tasks-tag", classes="box-tasks-tag")
+                        yield Label("", id="welcome-mode-tag", classes="box-mode-tag")
                 # Starter prompts replace the old help line (the footer keeps /help).
                 with Grid(id="welcome-chips"):
                     for label, prompt, color in WELCOME_CHIPS:
                         yield SuggestionChip(label, prompt, color, classes="chip")
 
-        yield VerticalScroll(id="chat-view")
+        yield ChatLog(id="chat-view")
 
         with Container(id="dock-container"):
             with Container(id="dock-prompt-card"):
@@ -2620,8 +2963,10 @@ class PhantomChat(App):
                 with Horizontal(id="dock-box-footer"):
                     yield Label(format_model_display_name(self.model_name), id="dock-model-tag", classes="box-model-tag")
                     yield Label("", id="dock-context-tag", classes="box-context-tag")
+                    yield Label("", id="dock-rating-tag", classes="box-rating-tag")
                     yield Static(classes="box-footer-spacer")
-                    yield Label("enter send · shift+enter newline · ↑↓ history", classes="box-hint-tag")
+                    yield Label("", id="dock-tasks-tag", classes="box-tasks-tag")
+                    yield Label("", id="dock-mode-tag", classes="box-mode-tag")
 
     def on_mount(self) -> None:
         self._apply_border_color(self.theme_color)
@@ -2840,11 +3185,15 @@ class PhantomChat(App):
             self.current_session_project_dir = ws_dir
             set_active_session(self.current_session_id)
             self._first_run = False
+            todo_store.clear_todos(self._todo_scope())
+            self.todos = []
+            self._build_phase = ""
         except Exception:
             self.current_session_id = f"sess_{int(time.time())}"
             self.current_session_title = "New Session"
             self.current_session_project_dir = str(get_workspace_dir())
             self._first_run = False
+        self._update_status_model()
 
     def _get_router_mode_suffix(self) -> str:
         """Effective routing mode suffix for the model tag, e.g. '/shuffle'.
@@ -2870,46 +3219,192 @@ class PhantomChat(App):
             pass
         return ""
 
-    def _tools_for_active_model(self) -> List[Dict[str, Any]]:
-        """Tool schemas to send this turn, scoped to the active model's provider.
+    def _todo_scope(self) -> str:
+        return self.current_session_id or "default"
 
-        The rule is: **built-in PhantomBox tools + the tools reachable from this
-        model's provider**, and nothing else.
+    def _restore_todos_for_scope(self) -> None:
+        """Load this session's saved task list into the shared store."""
+        saved_items: list = []
+        saved_phase = ""
+        if self.current_session_id:
+            try:
+                from phantombox.sessions import get_session_settings
+
+                settings = get_session_settings(self.current_session_id)
+                saved_items = settings.get("todos") or []
+                saved_phase = str(settings.get("todo_phase") or "")
+            except Exception:
+                saved_items = []
+        state = todo_store.hydrate_todos(self._todo_scope(), saved_items, saved_phase)
+        self.todos = state["items"]
+
+    def _persist_todos(self) -> None:
+        """Write the task list into this session's settings (CLI sessions only)."""
+        if not self.current_session_id:
+            return
+        try:
+            from phantombox.sessions import get_session_settings, save_session_settings
+
+            settings = get_session_settings(self.current_session_id)
+            settings["todos"] = list(self.todos)
+            settings["todo_phase"] = self._build_phase
+            save_session_settings(self.current_session_id, settings)
+        except Exception:
+            pass
+
+    def _refresh_todos(self) -> None:
+        state = todo_store.get_state(self._todo_scope())
+        self.todos = state["items"]
+        self._update_todo_tag()
+
+    def _update_todo_tag(self) -> None:
+        """Render the clickable 'Tasks done/total ◐' tag in both footers."""
+        if self.mode != "build":
+            for selector in ("#welcome-tasks-tag", "#dock-tasks-tag"):
+                try:
+                    lbl = self.query_one(selector, Label)
+                    lbl.update("")
+                    lbl.styles.display = "none"
+                except Exception:
+                    pass
+            return
+
+        state = todo_store.get_state(self._todo_scope())
+        self.todos = state["items"]
+        total = state["total"]
+        done = state["done"]
+        phase_prefix = f"{phase_label(self._build_phase)} · " if self._build_phase else ""
+        text = f"{phase_prefix}Tasks {done}/{total} {state['circle']}"
+        for selector in ("#welcome-tasks-tag", "#dock-tasks-tag"):
+            try:
+                lbl = self.query_one(selector, Label)
+                lbl.update(text)
+                lbl.styles.display = "block"
+            except Exception:
+                pass
+
+    def _open_todo_list(self) -> None:
+        state = todo_store.get_state(self._todo_scope())
+        self.todos = state["items"]
+        self.push_screen(TodoListModal(self.todos, self._build_phase, theme_color=self.theme_color))
+
+    def _messages_with_system_suffix(self, suffix: str) -> List[dict]:
+        """Copy the conversation and append a turn-only system block.
+
+        Anthropic accepts a single system block, so phase directives are merged
+        into the existing system prompt instead of being appended as new system
+        messages. The stored conversation is never mutated.
+        """
+        if not suffix:
+            return [dict(message) for message in self.messages]
+        messages = [dict(message) for message in self.messages]
+        if messages and messages[0].get("role") == "system":
+            first = dict(messages[0])
+            first["content"] = str(first.get("content") or "") + "\n\n" + suffix
+            messages[0] = first
+        else:
+            messages.insert(0, {"role": "system", "content": suffix})
+        return messages
+
+    def _phase_allowed_names(self, phase: str | None) -> Optional[set[str]]:
+        allowed = phase_allowed_tools(self.mode, phase)
+        if allowed is None:
+            return None
+        names = set(allowed) | {"todo"}
+        # Analyze is prompt-only: the task ledger is its sole tool.
+        if (phase or "").strip().lower() != "analyze":
+            names |= set(META_TOOL_NAMES)
+        return names
+
+    def _filter_tool_defs_for_phase(
+        self,
+        definitions: List[Dict[str, Any]],
+        phase: str | None,
+    ) -> List[Dict[str, Any]]:
+        allowed = self._phase_allowed_names(phase)
+        if allowed is None:
+            return list(definitions)
+        return [
+            tool for tool in definitions
+            if str(tool.get("function", {}).get("name", "")) in allowed
+        ]
+
+    def _scope_tool_defs(self, definitions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Provider-scope and mode-scope a standard tool list."""
+        from phantombox.providers import _model_tool_source, _tools_for_source, parse_model_identifier
+
+        source = _model_tool_source(self.model_name)
+        _p_info, raw_model = parse_model_identifier(self.model_name)
+        scoped = _tools_for_source(source, definitions, raw_model or self.model_name)
+        return filter_tools_for_mode(self.mode, scoped)
+
+    def _activate_discovered_tools(
+        self,
+        active_defs: List[Dict[str, Any]],
+        result: Any,
+        phase: str | None,
+    ) -> List[Dict[str, Any]]:
+        allowed = self._phase_allowed_names(phase) if self.mode == "build" else None
+        merged = activate_tools_from_result(
+            active_defs,
+            result,
+            include_terminal=True,
+            allowed_names=allowed,
+        )
+        merged = self._scope_tool_defs(merged)
+        if phase:
+            merged = self._filter_tool_defs_for_phase(merged, phase)
+        return merged
+
+    def _tools_for_active_model(self) -> List[Dict[str, Any]]:
+        """Tool schemas to send this turn, scoped to the mode and the provider.
+
+        Two cuts are applied, in order:
+
+        * **mode** - every mode declares its own minimal toolbox in
+          ``phantombox.modes`` (Learn: read_file only; Ask: none). A mode's
+          prompt and its schemas must agree, so the schemas are filtered here.
+        * **provider** - built-in PhantomBox tools plus the tools reachable from
+          this model's provider, and nothing else.
 
         * ``phantombox/router`` -> the full pool, because the router re-pools per
           route before dispatch (see stream_router_completion).
-        * a cloud model -> PhantomBox built-ins ONLY if the model is KNOWN to support
-          function calling (supports_tools returns True). If unknown (None) or
-          known unsupported (False), send no tools to avoid bare tool-call text.
-        * a model known to reject tools -> empty list, with a notice.
+        * a cloud or local model -> PhantomBox built-ins when tool support is
+          True OR unknown. Withholding schemas from an endpoint we merely do not
+          know about makes a model that was told it has tools emulate calls as
+          plain text; the stream loop retries without tools if the endpoint
+          rejects the tool payload.
+        * a model known to reject tools -> empty list, with a notice and a
+          turn-scoped instruction not to imitate tool calls.
         """
         from phantombox.capabilities import supports_tools
-        from phantombox.providers import _model_tool_source, _tools_for_source, parse_model_identifier
+        from phantombox.providers import _model_tool_source, parse_model_identifier
 
         self._tools_disabled_notice_pending = False
         try:
             p_info, raw_model = parse_model_identifier(self.model_name)
             source = _model_tool_source(self.model_name)
+            initial = get_initial_tool_definitions(mode=self.mode, include_terminal=True)
+
             if p_info and p_info.get("api_type") == "router":
-                return get_tool_definitions()
-            
-            # Check if this model is known to support tools
+                return self._scope_tool_defs(initial)
+
             tool_support = supports_tools(source, raw_model or self.model_name)
             if tool_support is False:
                 self._tools_disabled_notice_pending = True
                 return []
-            elif tool_support is None:
-                # Unknown support - be conservative and don't send tools
-                # to avoid models outputting bare tool-call JSON as text
-                return []
-            
-            scoped = _tools_for_source(source, get_tool_definitions(), raw_model or self.model_name)
-            if not scoped:
+
+            # True or unknown: send the schemas. Unknown covers local llama.cpp
+            # models and OpenAI-compatible gateways that are not in the
+            # capability table. Withholding tools here is what caused models to
+            # print <tool_call> text instead of calling tools.
+            scoped = self._scope_tool_defs(initial)
+            if not scoped and initial:
                 self._tools_disabled_notice_pending = True
             return scoped
         except Exception:
             pass
-        return get_tool_definitions()
+        return self._scope_tool_defs(get_initial_tool_definitions(mode=self.mode))
 
     def _tool_prep_label(self) -> str:
         """Human-readable status for the tool-preparation phase of a turn."""
@@ -2944,7 +3439,58 @@ class PhantomChat(App):
         except Exception:
             pass
 
+    def _update_rating_tag(self) -> None:
+        """Show the Plan & Build rating badge beside the context meter.
+
+        Only cloud ``provider:model`` identifiers are rated. Local llama.cpp
+        models, the router, subagents and remote servers stay selectable without
+        a label because they are the offline/fallback paths, not gated entries.
+        """
+        rating = None
+        mid = (self.model_name or "").strip()
+        if (
+            self.mode == "build"
+            and self.current_session_id is not None
+            and mid
+            and mid != "(no model selected)"
+            and ":" in mid
+            and not mid.startswith(("phantombox/", "server/"))
+        ):
+            rating = build_model_rating(mid)
+
+        for selector in ("#welcome-rating-tag", "#dock-rating-tag"):
+            try:
+                lbl = self.query_one(selector, Label)
+                if rating is None:
+                    lbl.styles.display = "none"
+                    try:
+                        lbl.tooltip = None
+                    except Exception:
+                        pass
+                    continue
+                lbl.update(rating["label"])
+                lbl.styles.background = rating["bg"]
+                lbl.styles.color = rating["fg"]
+                try:
+                    tip = str(rating["description"])
+                    score = rating.get("score")
+                    bench = rating.get("bench")
+                    if score is not None and bench:
+                        tip += f" ({bench} {score:g}%)"
+                    lbl.tooltip = tip
+                except Exception:
+                    pass
+                lbl.styles.display = "block"
+            except Exception:
+                pass
+
     def _update_status_model(self) -> None:
+        # The mode tag is session-independent, so it is refreshed first and
+        # always -- including on the first-run screen before a session exists.
+        self._update_mode_tag()
+        self._update_todo_tag()
+        self._update_rating_tag()
+
         # First-run UX: show placeholder until user picks model/project
         if self.current_session_id is None:
             # No session yet - show placeholders
@@ -2999,6 +3545,148 @@ class PhantomChat(App):
 
         self._update_top_bar()
 
+    def _update_mode_tag(self) -> None:
+        """Render the clickable 'Mode: <label>' tag in both prompt footers."""
+        text = f"Mode: {mode_info(self.mode)['label']}"
+        for selector in ("#welcome-mode-tag", "#dock-mode-tag"):
+            try:
+                self.query_one(selector, Label).update(text)
+            except Exception:
+                pass
+
+    def _open_mode_picker(self) -> None:
+        """Open the mode toggle and apply the chosen mode."""
+        def on_selected(chosen: str | None) -> None:
+            target_prompt = (
+                self.query_one("#welcome-prompt", PromptArea)
+                if self.in_welcome_mode
+                else self.query_one("#dock-prompt", PromptArea)
+            )
+            target_prompt.focus()
+            if chosen:
+                self.run_worker(self._set_mode(chosen))
+
+        self.push_screen(ModePickerModal(self.mode), on_selected)
+
+    async def _set_mode(self, mode: str, announce: bool = True) -> None:
+        """Switch task mode, re-gate the active model and refresh the prompt."""
+        new_mode = normalize_mode(mode)
+        if new_mode == self.mode:
+            return
+        self.mode = new_mode
+        try:
+            set_config_val("mode", new_mode)
+        except Exception:
+            pass
+        self._update_mode_tag()
+        self._update_todo_tag()
+        self._sync_system_prompt()
+        self._update_status_model()
+
+        if not announce:
+            return
+
+        info = mode_info(new_mode)
+        bench = info.get("bench")
+        lines = [f"Switched to [bold #58a6ff]{info['label']}[/bold #58a6ff] mode \u2014 {info['blurb']}."]
+        if bench:
+            short = BENCH_LABELS.get(bench, bench)
+            lines.append(
+                f"Only models scoring \u2265 {MODE_THRESHOLD:g}% on {short} can be selected "
+                f"in this mode; [cyan]/models[/cyan] is filtered accordingly."
+            )
+            if self.model_name and self.model_name not in ("(no model selected)",):
+                ok, reason = model_qualifies(new_mode, self.model_name)
+                if not ok:
+                    lines.append(
+                        f"The active model [bold]{format_model_display_name(self.model_name)}[/bold] "
+                        f"does not qualify ({reason}); pick a qualifying model with [cyan]/models[/cyan]."
+                    )
+        elif new_mode == "build":
+            lines.append(
+                "Every model is selectable here. Models are tagged "
+                "[#ffffff on #16a34a] Recommended [/], [#000000 on #eab308] Medium [/], "
+                "[#000000 on #f87171] Poor [/] or [#ffffff on #dc2626] Not Recommended [/] "
+                "by SWE-bench or MMLU-Pro score; hover the tag in the prompt footer for details."
+            )
+        else:
+            lines.append("Any model may be used in this mode.")
+        await self._add_system_message("\n".join(lines))
+
+    def _mode_filter(self, model_ids: list[str]) -> list[str]:
+        """Drop models that cannot serve the active mode."""
+        allowed, _rejected = filter_models_for_mode(self.mode, model_ids)
+        return allowed
+
+    async def _handle_mode_command(self, args: list[str], raw_arg: str) -> None:
+        """Show or change the current task mode.
+
+        ``/mode`` alone opens the picker; ``/mode <name>`` switches directly and
+        prints the same gate summary as the footer toggle.
+        """
+        self._switch_to_chat()
+        target = (raw_arg or "").strip()
+
+        if not target:
+            self._open_mode_picker()
+            return
+
+        if target.lower() in ("--list", "list", "--all"):
+            await self._handle_mode_info()
+            return
+
+        # Report the requested mode even if it cannot be honoured, so a typo is
+        # visible instead of silently landing on the default mode.
+        requested = normalize_mode(target)
+        squashed = re.sub(r"[^a-z]", "", target.lower())
+        known = squashed in {re.sub(r"[^a-z]", "", m) for m in MODES} or squashed in {
+            re.sub(r"[^a-z]", "", i["label"].lower()) for i in MODES.values()
+        }
+        if not known:
+            names = ", ".join(f"[cyan]{m}[/cyan]" for m in MODE_ORDER)
+            await self._add_system_message(
+                f"[yellow]Unknown mode '{target}'.[/yellow] Choose one of: {names}."
+            )
+            return
+
+        await self._set_mode(requested)
+
+    async def _handle_mode_info(self) -> None:
+        """Print the mode table with gates and the qualifying model count."""
+        self._switch_to_chat()
+        from phantombox.providers import list_connected_providers, fetch_cached_or_default_models
+
+        connected = [p for p in list_connected_providers() if p != "phantombox"]
+        pool: list[str] = []
+        for pid in connected:
+            pool.extend(f"{pid}:{m}" for m in fetch_cached_or_default_models(pid))
+
+        lines = ["[bold]Task modes[/bold] \u2014 gated modes filter by benchmark; Plan & Build tags every model:\n"]
+        for mid in MODE_ORDER:
+            info = MODES[mid]
+            bench = info.get("bench")
+            marker = "[bold green]\u25cf[/bold green]" if mid == self.mode else " ○"
+            if bench:
+                label = BENCH_LABELS.get(bench, bench)
+                gate = f"needs {label} \u2265 {MODE_THRESHOLD:g}%"
+                allowed = [m for m in pool if model_qualifies(mid, m)[0]]
+                count = f"{len(allowed)}" if pool else "?"
+                gate += f"  \u2014 {count} of {len(pool)} connected models qualify" if pool else ""
+            elif mid == "build":
+                gate = "any model \u00b7 tagged by SWE/Pro score"
+            else:
+                gate = "any model"
+            tools = mode_tool_summary(mid)
+            lines.append(
+                f"{marker} [bold]{info['label']}[/bold] \u2014 {info['blurb']}  "
+                f"[dim]({gate} \u00b7 tools: {tools})[/dim]"
+            )
+
+        lines.append("\nSwitch with [cyan]/mode <name>[/cyan] or click [bold]Mode:[/bold] in the prompt box.")
+        if not pool:
+            lines.append("[dim]No cloud providers connected, so only local and router models are usable.[/dim]")
+        await self._add_system_message("\n".join(lines))
+
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         btn_id = event.button.id
         if btn_id == "btn-new-session":
@@ -3012,6 +3700,10 @@ class PhantomChat(App):
         target_id = getattr(target, "id", None)
         if target_id in ("welcome-model-tag", "dock-model-tag"):
             self._open_recent_models_popup()
+        elif target_id in ("welcome-mode-tag", "dock-mode-tag"):
+            self._open_mode_picker()
+        elif target_id in ("welcome-tasks-tag", "dock-tasks-tag"):
+            self._open_todo_list()
 
     def _open_recent_models_popup(self) -> None:
         """Reveal small upbox showing recent 5 models."""
@@ -3061,9 +3753,13 @@ class PhantomChat(App):
         except Exception:
             pass
         set_workspace_dir(get_default_project_dir())
+        todo_store.clear_todos(self._todo_scope())
+        self.todos = []
+        self._build_phase = ""
+        self._update_todo_tag()
 
         self.messages = [{"role": "system", "content": self._build_system_prompt()}]
-        chat_view = self.query_one("#chat-view")
+        chat_view = self.query_one("#chat-view", ChatLog)
         await chat_view.remove_children()
 
         self._switch_to_welcome()
@@ -3115,6 +3811,18 @@ class PhantomChat(App):
             set_active_session(self.current_session_id)
         except Exception:
             pass
+        # Mode is session-scoped: pull this session's own mode (falling back to
+        # the global default) so switching sessions restores its model gate.
+        try:
+            self.mode = normalize_mode(load_config().get("mode", DEFAULT_MODE))
+            self._update_mode_tag()
+        except Exception:
+            pass
+        try:
+            self._restore_todos_for_scope()
+            self._update_todo_tag()
+        except Exception:
+            pass
         if sdata.get("model") and sdata["model"] != "unknown":
             self.model_name = sdata["model"]
         if sdata.get("project_dir"):
@@ -3126,8 +3834,9 @@ class PhantomChat(App):
         else:
             self.messages = [{"role": "system", "content": self._build_system_prompt()}]
 
-        chat_view = self.query_one("#chat-view")
+        chat_view = self.query_one("#chat-view", ChatLog)
         await chat_view.remove_children()
+        chat_view.anchor(True)
 
         # Show loading spinner first
         loading_container = Container(
@@ -3137,7 +3846,7 @@ class PhantomChat(App):
             classes="message-row role-system",
         )
         await chat_view.mount(loading_container)
-        chat_view.scroll_end(animate=False)
+        self._scroll_after_append(chat_view, force=True)
 
         # Switch to chat view so user sees the spinner
         self._switch_to_chat()
@@ -3145,7 +3854,7 @@ class PhantomChat(App):
         self._update_top_bar()
 
         # Render messages progressively in batches
-        await self._render_loaded_messages_progressive(chat_view, loading_container)
+        await self._render_loaded_messages(chat_view, loading_container)
 
         ws_name = Path(get_workspace_dir()).name
         await self._add_system_message(
@@ -3153,77 +3862,39 @@ class PhantomChat(App):
             f"[dim]Model: {self.model_name}  •  Project: {ws_name}  •  Tokens: {sdata.get('token_count', 0):,}[/dim]"
         )
 
-    async def _render_loaded_messages(self, chat_view: VerticalScroll) -> None:
-        """Render loaded messages with proper tool action cards."""
-        import rich.markup
-        from phantombox.tools import compute_unified_diff
-        
-        i = 0
-        while i < len(self.messages):
-            m = self.messages[i]
-            r = m.get("role")
-            c = m.get("content") or ""
-            
-            if r == "user":
-                await chat_view.mount(ChatMessage(self.user_name, c, "user", sender_color=self.user_color))
-                i += 1
-                
-            elif r == "assistant":
-                # Check if this assistant message has tool calls
-                tool_calls = m.get("tool_calls", [])
-                
-                # First render the assistant message content if any
-                if c:
-                    await chat_view.mount(ChatMessage(self.assistant_name, c, "assistant", sender_color=self.assistant_color))
-                
-                # Then render each tool call as a ToolActionCard
-                for tc in tool_calls:
-                    fn_name = tc.get("function", {}).get("name", "")
-                    fn_args_str = tc.get("function", {}).get("arguments", "{}")
-                    try:
-                        fn_args = json.loads(fn_args_str) if fn_args_str else {}
-                    except Exception:
-                        fn_args = {}
-                    
-                    # Look ahead for the corresponding tool result message
-                    tool_result = ""
-                    if i + 1 < len(self.messages) and self.messages[i + 1].get("role") == "tool":
-                        tool_result = self.messages[i + 1].get("content", "")
-                    
-                    # Build the appropriate card based on tool type
-                    if fn_name in ("create_file", "write_file", "edit_file", "delete_file"):
-                        # For file ops, reconstruct diff info from args/result
-                        await self._render_file_tool_card(chat_view, fn_name, fn_args, tool_result)
-                    elif fn_name in ("run_command", "execute_command"):
-                        await self._render_command_card(chat_view, fn_name, fn_args, tool_result)
-                    elif fn_name in ("read_file", "list_dir"):
-                        await self._render_read_tool_card(chat_view, fn_name, fn_args, tool_result)
-                    else:
-                        await self._render_generic_tool_card(chat_view, fn_name, fn_args, tool_result)
-                
-                # Skip the tool result message since we rendered it in the card
-                if i + 1 < len(self.messages) and self.messages[i + 1].get("role") == "tool":
-                    i += 2
-                else:
-                    i += 1
-                    
-            elif r == "tool":
-                # Standalone tool result (shouldn't happen normally, but handle it)
-                await chat_view.mount(ChatMessage("Tool Result", c[:400], "tool"))
-                i += 1
-            elif r == "system":
-                # System messages (prompts, rules) are for the model only - don't display in chat UI
-                i += 1
-            else:
-                # Other message types
-                await chat_view.mount(ChatMessage(r.capitalize(), c, r))
-                i += 1
+    async def _render_loaded_messages(self, chat_view: ChatLog, loading_container: Container) -> None:
+        """Render a saved conversation exactly like live chat does.
 
-    async def _render_loaded_messages_progressive(self, chat_view: VerticalScroll, loading_container: Container) -> None:
-        """Render loaded messages progressively in batches to keep UI responsive."""
-        import rich.markup
-        from phantombox.tools import compute_unified_diff
-        
+        Rows are mounted in batches so a long history does not freeze the UI,
+        but every message goes through the same widgets as the live path:
+        ``ChatMessage`` for user/assistant text and the shared tool cards for
+        tool calls. The mode's system prompt is never displayed.
+        """
+        def message_text(message: dict) -> str:
+            """Normalize a saved message's content to displayable text.
+
+            Sessions written by different providers/versions store content as a
+            plain string, as a multimodal part list, or as None on tool-call
+            turns. The live path always deals in strings, so the loaded path
+            converts to the same shape before mounting a ChatMessage.
+            """
+            raw = message.get("content")
+            if raw is None:
+                return ""
+            if isinstance(raw, str):
+                return raw
+            if isinstance(raw, list):
+                parts: List[str] = []
+                for part in raw:
+                    if isinstance(part, str):
+                        parts.append(part)
+                    elif isinstance(part, dict):
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            parts.append(text)
+                return "\n".join(parts)
+            return str(raw)
+
         # Remove loading spinner
         try:
             await loading_container.remove()
@@ -3240,16 +3911,21 @@ class PhantomChat(App):
             for idx in range(i, batch_end):
                 m = self.messages[idx]
                 r = m.get("role")
-                c = m.get("content") or ""
+                c = message_text(m)
                 
                 if r == "user":
-                    await chat_view.mount(ChatMessage(self.user_name, c, "user", sender_color=self.user_color))
+                    # Same widget, sender and colour as the live user bubble.
+                    await chat_view.mount(
+                        ChatMessage(self.user_name, c, "user", sender_color=self.user_color)
+                    )
                     
                 elif r == "assistant":
-                    tool_calls = m.get("tool_calls", [])
+                    tool_calls = m.get("tool_calls") or []
                     
                     if c:
-                        await chat_view.mount(ChatMessage(self.assistant_name, c, "assistant", sender_color=self.assistant_color))
+                        await chat_view.mount(
+                            ChatMessage(self.assistant_name, c, "assistant", sender_color=self.assistant_color)
+                        )
                     
                     for tc in tool_calls:
                         fn_name = tc.get("function", {}).get("name", "")
@@ -3261,7 +3937,7 @@ class PhantomChat(App):
                         
                         tool_result = ""
                         if idx + 1 < len(self.messages) and self.messages[idx + 1].get("role") == "tool":
-                            tool_result = self.messages[idx + 1].get("content", "")
+                            tool_result = message_text(self.messages[idx + 1])
                         
                         if fn_name in ("create_file", "write_file", "edit_file", "delete_file"):
                             await self._render_file_tool_card(chat_view, fn_name, fn_args, tool_result)
@@ -3272,31 +3948,27 @@ class PhantomChat(App):
                         else:
                             await self._render_generic_tool_card(chat_view, fn_name, fn_args, tool_result)
                     
-                    # Skip tool result message since we rendered it in the card
-                    if idx + 1 < len(self.messages) and self.messages[idx + 1].get("role") == "tool":
-                        pass  # Will be handled by the next iteration
-                    
                 elif r == "tool":
-                    # Skip standalone tool results (already handled with assistant messages)
+                    # Tool results are shown inside the assistant's tool card.
                     pass
                 elif r == "system":
-                    # System messages are for the model only - don't display in chat UI
+                    # System messages (prompts, rules) are for the model only.
                     pass
                 else:
-                    await chat_view.mount(ChatMessage(r.capitalize(), c, r))
+                    await chat_view.mount(ChatMessage(str(r or "Message").capitalize(), c, str(r or "system")))
             
-            # Scroll to show new messages
-            chat_view.scroll_end(animate=False)
+            # Scroll to show new messages (follow tail while progressive loading)
+            self._follow_latest(chat_view)
             
             # Yield to event loop to keep UI responsive
             await asyncio.sleep(0.01)
             
             i = batch_end
         
-        # Ensure we're at the bottom
-        chat_view.scroll_end(animate=False)
+        # Keep following the live tail until the user scrolls away.
+        chat_view.anchor(True)
 
-    async def _render_file_tool_card(self, chat_view: VerticalScroll, fn_name: str, fn_args: dict, tool_result: str) -> None:
+    async def _render_file_tool_card(self, chat_view: ChatLog, fn_name: str, fn_args: dict, tool_result: str) -> None:
         """Render a file operation tool card for loaded session."""
         from phantombox.tools import compute_unified_diff
         import rich.markup
@@ -3322,12 +3994,12 @@ class PhantomChat(App):
             diff = compute_unified_diff(old_str, new_str)
             body = build_diff_rich(diff, max_lines=12)
         elif fn_name == "delete_file":
-            body = "[#6e7681](file deleted)[/#6e7681]"
+            body = f"[#6e7681]Deleted file: {rich.markup.escape(rel)}[/#6e7681]"
         
         card = ToolActionCard(title, body, kind="file", action={"op": fn_name.replace("_file", ""), "path": rel, "diff": []})
         await chat_view.mount(card)
 
-    async def _render_command_card(self, chat_view: VerticalScroll, fn_name: str, fn_args: dict, tool_result: str) -> None:
+    async def _render_command_card(self, chat_view: ChatLog, fn_name: str, fn_args: dict, tool_result: str) -> None:
         """Render a shell command tool card for loaded session."""
         import rich.markup
         cmd = fn_args.get("command", "") or fn_args.get("path", "")
@@ -3347,7 +4019,7 @@ class PhantomChat(App):
         card = ToolActionCard(title, body, kind="command")
         await chat_view.mount(card)
 
-    async def _render_read_tool_card(self, chat_view: VerticalScroll, fn_name: str, fn_args: dict, tool_result: str) -> None:
+    async def _render_read_tool_card(self, chat_view: ChatLog, fn_name: str, fn_args: dict, tool_result: str) -> None:
         """Render a read_file or list_dir tool card for loaded session."""
         import rich.markup
         
@@ -3384,7 +4056,7 @@ class PhantomChat(App):
         card = ToolActionCard(title, body, kind="tool", action=None)
         await chat_view.mount(card)
 
-    async def _render_generic_tool_card(self, chat_view: VerticalScroll, fn_name: str, fn_args: dict, tool_result: str) -> None:
+    async def _render_generic_tool_card(self, chat_view: ChatLog, fn_name: str, fn_args: dict, tool_result: str) -> None:
         """Render a generic tool card for loaded session."""
         import rich.markup
         from phantombox.tools import get_tool_definitions
@@ -3403,6 +4075,11 @@ class PhantomChat(App):
             "git_status": "Checked git status",
             "git_diff": "Checked git diff",
             "get_current_datetime": "Read clock",
+            "search_tools": "Searched tools",
+            "all_tools": "Listed all tools",
+            "search_skill": "Searched skills",
+            "load_skill": "Loaded skill",
+            "todo": "Updated task list",
         }
         friendly = friendly_names.get(fn_name, f"Used {fn_name}")
         
@@ -3465,7 +4142,7 @@ class PhantomChat(App):
             return True
         return False
 
-    def _chat_view(self) -> Optional[VerticalScroll]:
+    def _chat_view(self) -> Optional[ChatLog]:
         """The chat log, or None while the app is shutting down.
 
         A background command can still be printing when the user quits; an
@@ -3473,9 +4150,36 @@ class PhantomChat(App):
         a normal exit into a crash.
         """
         try:
-            return self.query_one("#chat-view", VerticalScroll)
+            return self.query_one("#chat-view", ChatLog)
         except Exception:
             return None
+
+    def _follow_latest(self, chat_view: Optional[ChatLog]) -> None:
+        """Follow new content only while the user is at the live tail.
+
+        Textual's anchor is released as soon as the user scrolls away, so a
+        streaming update must not drag the viewport back to the bottom while
+        the user is reading earlier content.
+        """
+        if chat_view is None:
+            return
+        try:
+            anchored = getattr(chat_view, "_anchored", False) and not getattr(
+                chat_view, "_anchor_released", False
+            )
+            if anchored or chat_view.is_vertical_scroll_end:
+                chat_view.scroll_end(animate=False)
+        except Exception:
+            pass
+
+    def _scroll_after_append(self, chat_view: Optional[ChatLog], force: bool = False) -> None:
+        """Scroll after a non-streaming append, or follow the tail while streaming."""
+        if chat_view is None:
+            return
+        if force or not self._is_generating:
+            chat_view.scroll_end(animate=False)
+        else:
+            self._follow_latest(chat_view)
 
     async def _add_system_message(self, text: str) -> None:
         chat_view = self._chat_view()
@@ -3483,7 +4187,15 @@ class PhantomChat(App):
             return
         msg = ChatMessage("System", text, "system")
         await chat_view.mount(msg)
-        chat_view.scroll_end(animate=False)
+        self._scroll_after_append(chat_view)
+
+    async def _finalize_pinned_message(self) -> None:
+        """Clear per-turn bookkeeping.
+
+        The user message already lives in the chronological conversation log,
+        so there is nothing to move or re-mount here.
+        """
+        self._pinned_user_msg = None
 
     def _call_later_threadsafe(self, callback, *args) -> None:
         """Schedule an (async) callback on the app's message pump from any thread.
@@ -3505,10 +4217,10 @@ class PhantomChat(App):
         animating and leaves the user stuck on a long operation.
         """
         try:
-            chat_view = self.query_one("#chat-view", VerticalScroll)
+            chat_view = self.query_one("#chat-view", ChatLog)
             spinner = SpinnerThinking(color=color, label_text=label)
             await chat_view.mount(spinner)
-            chat_view.scroll_end(animate=False)
+            self._scroll_after_append(chat_view)
             return spinner
         except Exception:
             return None
@@ -3639,6 +4351,11 @@ class PhantomChat(App):
             "git_status": "Checked git status",
             "git_diff": "Checked git diff",
             "get_current_datetime": "Read clock",
+            "search_tools": "Searched tools",
+            "all_tools": "Listed all tools",
+            "search_skill": "Searched skills",
+            "load_skill": "Loaded skill",
+            "todo": "Updated task list",
         }.get(tool_name, f"Used {tool_name}")
         args = fn_args or {}
         detail = (
@@ -3646,10 +4363,15 @@ class PhantomChat(App):
             or args.get("query")
             or args.get("nickname")
             or args.get("source_path")
+            or args.get("name")
             or ""
         )
+        if tool_name in ("search_tools", "search_skill"):
+            keywords = args.get("keywords") or []
+            if isinstance(keywords, list):
+                detail = ", ".join(str(item) for item in keywords)
         detail_str = f" · {rich.markup.escape(str(detail))}" if detail else ""
-        action_text = str(args.get("action", "")) if tool_name == "memory" else ""
+        action_text = str(args.get("action", "")) if tool_name in ("memory", "todo") else ""
         if action_text:
             detail_str += f" [#6e7681]({rich.markup.escape(action_text)})[/#6e7681]"
 
@@ -3662,10 +4384,18 @@ class PhantomChat(App):
             body = f"[#8b949e]{rich.markup.escape(preview)}[/#8b949e]"
         elif tool_name == "create_folder" and text:
             body = f"[#8b949e]{rich.markup.escape(text)}[/#8b949e]"
+        elif tool_name == "todo" and text:
+            try:
+                payload = json.loads(text)
+                summary = str(payload.get("summary") or "")
+            except Exception:
+                summary = ""
+            if summary:
+                body = f"[#8b949e]{rich.markup.escape(summary)}[/#8b949e]"
 
         card = ToolActionCard(f"{friendly}{detail_str}", body, kind="tool", action=None)
         await chat_view.mount(card)
-        chat_view.scroll_end(animate=False)
+        self._scroll_after_append(chat_view)
 
     async def _add_file_action_card(self, tool_name: str, text: str) -> None:
         """Mount a collapsible file-step card with diff counters and preview."""
@@ -3700,12 +4430,15 @@ class PhantomChat(App):
             # Show folder creation path instead of diff
             folder_path = rel
             body = f"[#8b949e]Created folder at: {rich.markup.escape(folder_path)}[/#8b949e]"
+        elif op == "delete":
+            # Show deleted file path (no diff for deletions)
+            body = f"[#6e7681]Deleted file: {rich.markup.escape(rel)}[/#6e7681]"
         else:
             body = build_diff_rich(action.get("diff", []), max_lines=12)
         
         card = ToolActionCard(title, body, kind="file", action=action)
         await chat_view.mount(card)
-        chat_view.scroll_end(animate=False)
+        self._scroll_after_append(chat_view)
 
     async def _add_command_card(self, tool_name: str, fn_args: dict, text: str) -> None:
         """Mount a collapsible shell step showing the command and its output."""
@@ -3729,10 +4462,9 @@ class PhantomChat(App):
             body = "[#6e7681](no command recorded)[/#6e7681]"
         card = ToolActionCard(title, body, kind="command")
         await chat_view.mount(card)
-        chat_view.scroll_end(animate=False)
+        self._scroll_after_append(chat_view)
 
     async def _add_search_indicator(self, pages_count: int, query: str = "") -> None:
-        import rich.markup
         chat_view = self.query_one("#chat-view")
         if pages_count <= 0:
             label = "Searched the web"
@@ -3741,14 +4473,15 @@ class PhantomChat(App):
         else:
             label = f"Searched {pages_count} pages"
 
+        # The search row is rendered with plain Text, not markup, so the query
+        # must stay raw here or its brackets would leak into the chat.
         if query:
-            safe_q = rich.markup.escape(query)
-            content = f"🔍 {label} for '[italic]{safe_q}[/italic]'"
+            content = f"🔍 {label} for '{query}'"
         else:
             content = f"🔍 {label}"
         msg = ChatMessage("Internet Search", content, "search")
         await chat_view.mount(msg)
-        chat_view.scroll_end(animate=False)
+        self._scroll_after_append(chat_view)
 
     async def on_suggestions_row_selected(self, event: SuggestionsRow.Selected) -> None:
         """When user clicks or presses Enter on a suggestion, immediately submit it as user message."""
@@ -3772,12 +4505,25 @@ class PhantomChat(App):
         if raw_text.lower() in ("/stop", "/cancel", "/abort"):
             if self._is_generating:
                 self._stop_requested = True
+                # Clean up all streaming UI elements
                 if self._current_thinking_container:
                     try:
                         await self._current_thinking_container.remove()
                     except Exception:
                         pass
                     self._current_thinking_container = None
+                if self._current_assistant_msg:
+                    try:
+                        await self._current_assistant_msg.remove()
+                    except Exception:
+                        pass
+                    self._current_assistant_msg = None
+                if self._stream_spinner:
+                    try:
+                        await self._stream_spinner.remove()
+                    except Exception:
+                        pass
+                    self._stream_spinner = None
                 self._is_generating = False
                 await self._add_system_message("[bold yellow]Generation stopped by user.[/bold yellow]")
             else:
@@ -3849,12 +4595,25 @@ class PhantomChat(App):
         if cmd in ("/stop", "/cancel", "/abort"):
             if self._is_generating:
                 self._stop_requested = True
+                # Clean up all streaming UI elements
                 if self._current_thinking_container:
                     try:
                         await self._current_thinking_container.remove()
                     except Exception:
                         pass
                     self._current_thinking_container = None
+                if self._current_assistant_msg:
+                    try:
+                        await self._current_assistant_msg.remove()
+                    except Exception:
+                        pass
+                    self._current_assistant_msg = None
+                if self._stream_spinner:
+                    try:
+                        await self._stream_spinner.remove()
+                    except Exception:
+                        pass
+                    self._stream_spinner = None
                 self._is_generating = False
                 await self._add_system_message("[bold yellow]Generation stopped by user.[/bold yellow]")
             else:
@@ -3905,6 +4664,15 @@ class PhantomChat(App):
             await self._handle_phantombox_command(args, raw_arg)
             return
 
+        if cmd in ("/mode", "/modes"):
+            await self._handle_mode_command(args, raw_arg)
+            return
+
+        if cmd in ("/tasks", "/todo"):
+            self._switch_to_chat()
+            self._open_todo_list()
+            return
+
         if cmd == "/models":
             if raw_arg:
                 if "--thinking" in raw_arg.lower():
@@ -3933,7 +4701,7 @@ class PhantomChat(App):
                     }
                 ]
             self._update_status_model()
-            chat_view = self.query_one("#chat-view")
+            chat_view = self.query_one("#chat-view", ChatLog)
             await chat_view.remove_children()
             self._switch_to_chat()
             if keep_context:
@@ -3956,6 +4724,10 @@ class PhantomChat(App):
                 "Available commands:\n"
                 "  • /help --usage - Full guide: model choice, context, rules, memory, settings, tool cards\n"
                 "  • /stop - Stop the model from answering (or press Esc)\n"
+                "  • /mode - Switch task mode (Learn, Plan & Build, Ask, Debug, Review). Each mode only\n"
+                "    allows models proven good at that job — /models is filtered to match.\n"
+                "  • /mode <name> - Switch mode directly (or /mode --list to see gates & model counts)\n"
+                "  • /tasks - Show the Plan & Build task list (or click Tasks in the prompt box)\n"
                 "  • /models --thinking <yes|no> - Toggle deep reasoning / thinking mode (or /thinking yes|no)\n"
                 "  • /phantombox --routes - Show (or rescan) every cloud model returning 200 OK\n"
                 "  • /models - Switch between local models & connected cloud models\n"
@@ -4073,7 +4845,8 @@ class PhantomChat(App):
 
             "[bold]8. Everyday commands[/bold]\n"
             "  • [cyan]/models[/cyan] pick a model  •  [cyan]/models --thinking yes|no[/cyan] toggle deep reasoning\n"
-            "  • [cyan]/settings[/cyan] session settings  •  [cyan]/providers --connect[/cyan] add provider keys  •  [cyan]/providers list[/cyan] check them\n"
+            "  • [cyan]/tasks[/cyan] open the Plan & Build task list  •  [cyan]/settings[/cyan] session settings\n"
+            "  • [cyan]/providers --connect[/cyan] add provider keys  •  [cyan]/providers list[/cyan] check them\n"
             "  • [cyan]/phantombox --routes[/cyan] verified routes  •  [cyan]/stop[/cyan] cancel a run  •  [cyan]/help[/cyan] command list\n"
             "  • [cyan]/clear --keep-context[/cyan] wipe chat but preserve context  •  [cyan]/compress[/cyan] summarize conversation\n"
             "  • [cyan]/user <name>[/cyan] and [cyan]/assistant <name>[/cyan] rename speakers for this session; add [cyan]--global[/cyan] to persist the name.\n"
@@ -4288,7 +5061,7 @@ class PhantomChat(App):
             ]
             
             # Clear and rebuild chat view
-            chat_view = self.query_one("#chat-view")
+            chat_view = self.query_one("#chat-view", ChatLog)
             await chat_view.remove_children()
             
             # Show the summary in chat
@@ -4296,7 +5069,7 @@ class PhantomChat(App):
             await self._add_system_message("Conversation compressed. Summary:")
             msg = ChatMessage("System", summary, "system")
             await chat_view.mount(msg)
-            chat_view.scroll_end(animate=False)
+            self._scroll_after_append(chat_view)
             
             # Update context indicator
             self._update_status_model()
@@ -6394,10 +7167,10 @@ class PhantomChat(App):
                     id="scan-warning",
                 )
                 try:
-                    chat_view = self.query_one("#chat-view", VerticalScroll)
+                    chat_view = self.query_one("#chat-view", ChatLog)
                     await chat_view.mount(spinner)
                     await chat_view.mount(warning)
-                    chat_view.scroll_end(animate=False)
+                    self._scroll_after_append(chat_view, force=True)
                 except Exception:
                     spinner = None
                     warning = None
@@ -6621,7 +7394,9 @@ class PhantomChat(App):
                 from phantombox.capabilities import tool_capability_label
                 cap = tool_capability_label(pid, mid)
                 cap_str = "" if cap == "tools: yes" else f" [dim]({cap})[/dim]"
-                label = f"● [cyan]{tag}[/] {mid}{cap_str}{curr_str}"
+                score_str = mode_score_suffix(mid, self.mode)
+                score_tag = f" [dim green]({score_str})[/dim green]" if score_str else ""
+                label = f"● [cyan]{tag}[/] {mid}{score_tag}{cap_str}{curr_str}"
                 options.append((full_model_id, label, True))
 
         # 3. Connected Remote PhantomBox Servers (/server --connect)
@@ -6688,11 +7463,33 @@ class PhantomChat(App):
                 continue
             p_name = p_info.get("name", pid)
             m_items = []
-            for mid in models_list:
+            allowed, rejected = filter_models_for_mode(self.mode, models_list)
+            is_build = self.mode == "build"
+            for mid in allowed:
                 full_model_id = f"{pid}:{mid}"
                 cap = tool_capability_label(pid, mid)
                 cap_str = "" if cap == "tools: yes" else f" [dim]({cap})[/dim]"
-                m_items.append((full_model_id, f"{mid}{cap_str}"))
+                if is_build:
+                    rating = build_model_rating(mid)
+                    rating_tag = f" [{rating['fg']} on {rating['bg']}] {rating['label']} [/]"
+                    score = rating.get("score")
+                    bench = rating.get("bench")
+                    score_str = (
+                        f" [dim]{bench} {score:g}%[/dim]"
+                        if score is not None and bench
+                        else ""
+                    )
+                    score_tag = f"{rating_tag}{score_str}"
+                else:
+                    score_str = mode_score_suffix(mid, self.mode)
+                    score_tag = f" [dim green]({score_str})[/dim green]" if score_str else ""
+                m_items.append((full_model_id, f"{mid}{score_tag}{cap_str}"))
+
+            if not m_items:
+                # Every catalog model was gated out. Say why instead of hiding
+                # the provider entirely, so the gate is never mistaken for a bug.
+                reason = rejected[0][1] if rejected else "no models in this mode"
+                m_items.append((f"{pid}:__none__", f"[dim]no qualifying models in {mode_info(self.mode)['label']} \u2014 {reason}[/dim]"))
 
             groups[pid] = {
                 "name": p_name,
@@ -6746,10 +7543,10 @@ class PhantomChat(App):
             self._switch_to_chat()
             status = None
             try:
-                chat_view = self.query_one("#chat-view", VerticalScroll)
+                chat_view = self.query_one("#chat-view", ChatLog)
                 status = SpinnerThinking(color="#38bdf8", label_text="Loading provider models…")
                 await chat_view.mount(status)
-                chat_view.scroll_end(animate=False)
+                self._scroll_after_append(chat_view, force=True)
             except Exception:
                 status = None
             try:
@@ -6880,6 +7677,23 @@ class PhantomChat(App):
             f"[dim]after[/dim] [bold green]{meta.get('time', '')}[/bold green]"
         )
 
+    def _is_mode_gated_target(self, model_id: str) -> bool:
+        """True when ``model_id`` is a cloud model that the active mode gates.
+
+        Local llama.cpp models and remote PhantomBox servers are not gated: they
+        expose no benchmark scores in our catalog, and the local model is the
+        offline fallback that must stay selectable in every mode.
+        """
+        mid = (model_id or "").strip()
+        if not mid or mid.startswith("phantombox/"):
+            return False
+        if mid.startswith("server/"):
+            return False
+        if not mode_info(self.mode).get("bench"):
+            return False
+        # Only 'provider:model' cloud identifiers carry benchmark scores.
+        return ":" in mid
+
     def _record_recent_model(self, m_name: str) -> None:
         """Keep track of recently selected models in persistent config."""
         try:
@@ -6909,6 +7723,27 @@ class PhantomChat(App):
         if resolved != target_key:
             target_key = resolved
             self._update_status_model()
+
+        # Mode gate: a model that does not clear the active mode's benchmark
+        # must not become active, even when named explicitly with
+        # '/models <model>'.
+        #
+        # Only cloud/provider models are gated. Local llama.cpp models carry no
+        # public benchmark score, and they are the offline fallback -- gating
+        # them would leave a mode with no usable model at all on a machine with
+        # no provider keys. Router/subagents forward to gated models and are
+        # filtered inside stream_router_completion instead.
+        if self._is_mode_gated_target(target_key):
+            ok, reason = model_qualifies(self.mode, target_key)
+            if not ok:
+                info = mode_info(self.mode)
+                await self._add_system_message(
+                    f"[yellow]{format_model_display_name(target_key)} cannot be used in "
+                    f"{info['label']} mode[/yellow] \u2014 {reason}.\n"
+                    f"Run [cyan]/models[/cyan] to pick a qualifying model, or switch mode "
+                    f"by clicking [bold]Mode:[/bold] in the prompt box (or [cyan]/mode <name>[/cyan])."
+                )
+                return
 
         self._record_recent_model(target_key)
 
@@ -6999,6 +7834,12 @@ class PhantomChat(App):
         self._record_history(text)
         if self._is_generating:
             self._stop_requested = True
+            if self._current_assistant_msg:
+                try:
+                    await self._current_assistant_msg.remove()
+                except Exception:
+                    pass
+                self._current_assistant_msg = None
             if self._current_thinking_container:
                 try:
                     await self._current_thinking_container.remove()
@@ -7021,73 +7862,60 @@ class PhantomChat(App):
 
         self.messages.append({"role": "user", "content": text})
         self._update_status_model()
-        chat_view = self.query_one("#chat-view")
+        chat_view = self.query_one("#chat-view", ChatLog)
 
-        # Mount user message bubble with customized user color
-        user_msg = ChatMessage(self.user_name, text, "user", sender_color=self.user_color)
-        await chat_view.mount(user_msg)
-        chat_view.scroll_end(animate=False)
+        # Append the new turn at the bottom of the chronological log.  The
+        # user message is the turn anchor; ChatLog pins it once it reaches the
+        # top of the viewport and lets the assistant content flow underneath.
+        self._pinned_user_msg = ChatMessage(self.user_name, text, "user", sender_color=self.user_color)
+        await chat_view.mount(self._pinned_user_msg)
 
-        # Show thinking indicator with spinner using assistant color
-        # Defensive cleanup: if a previous turn left a stale thinking/spinner row
-        # in the view (e.g. after an unhandled worker crash), remove it first so
-        # mounting a new one can never raise DuplicateIds.
-        try:
-            for stale_row in chat_view.query(".role-assistant#thinking-row, .role-assistant[id^='thinking-row']"):
-                await stale_row.remove()
-        except Exception:
-            pass
-        try:
-            stale_spinner = chat_view.query_one("#active-stream-spinner")
-            await stale_spinner.remove()
-        except Exception:
-            pass
-
-        # Unique per-turn id: two turns can never collide on the same widget id.
-        self._thinking_seq = getattr(self, "_thinking_seq", 0) + 1
-        thinking_row_id = f"thinking-row-{self._thinking_seq}"
-
-        asst_header = Static(f"● {self.assistant_name}", classes="message-header")
-        if self.assistant_color:
-            asst_header.styles.color = self.assistant_color
-
-        thinking_container = Container(
-            asst_header,
-            SpinnerThinking(color=self.assistant_color),
-            id=thinking_row_id,
-            classes="message-row role-assistant",
+        # Mount assistant message container ONCE with empty content.  It stays
+        # in the log and is updated in-place for smooth streaming.
+        self._current_assistant_msg = ChatMessage(
+            self.assistant_name,
+            "",
+            "assistant",
+            sender_color=self.assistant_color,
         )
-        self._current_thinking_container = thinking_container
-        await chat_view.mount(thinking_container)
-        chat_view.scroll_end(animate=False)
+        await chat_view.mount(self._current_assistant_msg)
+
+        # Add streaming spinner at the live tail.
+        self._stream_spinner = SpinnerThinking(color=self.assistant_color, label_text="Thinking…", id="active-stream-spinner")
+        await chat_view.mount(self._stream_spinner)
+
+        # Keep the live tail visible until the user scrolls away.
+        chat_view.anchor(True)
 
         # Launch streaming worker
-        self._stream_completion(thinking_container)
+        self._stream_completion()
 
-    async def _force_synthesis(self, thinking_container: Container, chat_view) -> None:
+    async def _force_synthesis(self, chat_view) -> None:
         """Fallback: directly ask the model to synthesize a final response from tool results.
 
         Called when the normal tool-loop seems stuck (model not responding after tools).
+        Uses the new smooth display approach - mounts assistant message once, updates in-place.
         """
         try:
-            # Remove the stuck thinking container
-            try:
-                await thinking_container.remove()
-            except Exception:
-                pass
-
-            # Create a fresh thinking container for the forced synthesis
-            asst_header = Static(f"● {self.assistant_name}", classes="message-header")
-            if self.assistant_color:
-                asst_header.styles.color = self.assistant_color
-            force_container = Container(
-                asst_header,
-                SpinnerThinking(color=self.assistant_color, label_text="Generating final response…"),
-                id="force-synthesis-row",
-                classes="message-row role-assistant",
+            # Mount assistant message for synthesis (replaces any existing)
+            if self._current_assistant_msg:
+                try:
+                    await self._current_assistant_msg.remove()
+                except Exception:
+                    pass
+            
+            self._current_assistant_msg = ChatMessage(
+                self.assistant_name,
+                "",
+                "assistant",
+                sender_color=self.assistant_color,
             )
-            await chat_view.mount(force_container)
-            chat_view.scroll_end(animate=False)
+            await chat_view.mount(self._current_assistant_msg)
+            
+            # Add spinner
+            self._stream_spinner = SpinnerThinking(color=self.assistant_color, label_text="Generating final response…", id="active-stream-spinner")
+            await chat_view.mount(self._stream_spinner)
+            self._follow_latest(chat_view)
 
             # Add a system prompt telling the model to synthesize a final answer
             synthesis_prompt = (
@@ -7100,7 +7928,6 @@ class PhantomChat(App):
             # Stream the forced synthesis
             turn_tools = []  # No tools allowed for forced synthesis
             first_token = True
-            current_assistant_msg = None
             full_reply = ""
 
             async for delta in stream_chat_deltas(
@@ -7114,19 +7941,26 @@ class PhantomChat(App):
                 raw_content = delta.get("content")
                 if raw_content:
                     if first_token:
-                        await force_container.remove()
                         first_token = False
-                        current_assistant_msg = ChatMessage(
-                            self.assistant_name,
-                            "",
-                            "assistant",
-                            sender_color=self.assistant_color,
-                        )
-                        await chat_view.mount(current_assistant_msg)
+                        # Update spinner label
+                        if self._stream_spinner:
+                            try:
+                                self._stream_spinner.set_label("Generating…")
+                            except Exception:
+                                pass
+                    
                     full_reply += raw_content
-                    if current_assistant_msg:
-                        current_assistant_msg.update_content(full_reply)
-                    chat_view.scroll_end(animate=False)
+                    if self._current_assistant_msg:
+                        self._current_assistant_msg.update_content(full_reply)
+                    self._follow_latest(chat_view)
+
+            # Clean up spinner
+            if self._stream_spinner:
+                try:
+                    await self._stream_spinner.remove()
+                except Exception:
+                    pass
+                self._stream_spinner = None
 
             # Clean up and save
             self.messages.pop()  # Remove the synthesis prompt
@@ -7136,9 +7970,9 @@ class PhantomChat(App):
 
             # Show attribution
             imprint = self._imprint_line()
-            if imprint and current_assistant_msg is not None:
+            if imprint and self._current_assistant_msg is not None:
                 try:
-                    line = current_assistant_msg.query_one("#message-imprint-line", Static)
+                    line = self._current_assistant_msg.query_one("#message-imprint-line", Static)
                     line.update(imprint)
                     line.styles.display = "block"
                 except Exception:
@@ -7147,50 +7981,178 @@ class PhantomChat(App):
         except Exception as e:
             await self._add_system_message(f"[red]Synthesis failed: {e}[/red]")
         finally:
+            # Move pinned user message to chat history
+            await self._finalize_pinned_message()
             self._is_generating = False
-            self._current_thinking_container = None
+            self._current_assistant_msg = None
+            self._stream_spinner = None
             self._update_status_model()
 
+    def _discovery_guard(self, fn_name: str, fn_args: Dict[str, Any]) -> Optional[str]:
+        """Block repeated discovery calls so a model cannot loop on search."""
+        if fn_name == "search_tools":
+            raw = fn_args.get("keywords") or []
+            if isinstance(raw, str):
+                keywords = [raw]
+            elif isinstance(raw, (list, tuple)):
+                keywords = [str(item) for item in raw]
+            else:
+                keywords = []
+            signature = "|".join(sorted(k.strip().lower() for k in keywords if k.strip()))
+            if signature and signature in self._search_signatures:
+                return (
+                    "Error: you already searched for these keywords. Use the tools you have "
+                    "or call all_tools once; do not repeat the search."
+                )
+            if len(self._search_signatures) >= 6:
+                return (
+                    "Error: tool-search budget exhausted for this turn. Act with the tools "
+                    "you already have."
+                )
+            if signature:
+                self._search_signatures.add(signature)
+            return None
+
+        if fn_name == "all_tools":
+            if self._all_tools_used:
+                return (
+                    "Error: all_tools was already used this turn. Stop searching and act with "
+                    "the tools you have."
+                )
+            self._all_tools_used = True
+            return None
+
+        if fn_name == "search_skill":
+            raw = fn_args.get("keywords") or []
+            if isinstance(raw, str):
+                keywords = [raw]
+            elif isinstance(raw, (list, tuple)):
+                keywords = [str(item) for item in raw]
+            else:
+                keywords = []
+            signature = "|".join(sorted(k.strip().lower() for k in keywords if k.strip()))
+            if signature and signature in self._skill_search_signatures:
+                return (
+                    "Error: duplicate skill search. Load the match you have or continue "
+                    "without a skill."
+                )
+            if len(self._skill_search_signatures) >= 3:
+                return "Error: skill-search budget exhausted. Continue the task without a skill."
+            if signature:
+                self._skill_search_signatures.add(signature)
+            return None
+
+        return None
+
+    def _run_tool_call(
+        self,
+        fn_name: str,
+        fn_args: Dict[str, Any],
+        allowed_tools: Optional[set[str]],
+    ) -> str:
+        if fn_name == "todo":
+            todo_store.set_phase(self._todo_scope(), self._build_phase)
+        return execute_tool(
+            fn_name,
+            fn_args,
+            provider_or_model=self.model_name,
+            scope=self._todo_scope(),
+            allowed_tools=sorted(allowed_tools) if allowed_tools is not None else None,
+            include_terminal=True,
+        )
+
+    async def _render_tool_step(self, fn_name: str, fn_args: Dict[str, Any], tool_result: str) -> None:
+        if fn_name == "internet_search":
+            search_count = 0
+            match = re.search(r"\((\d+)\s+pages found\)", tool_result)
+            if match:
+                search_count = int(match.group(1))
+            else:
+                search_count = len(re.findall(r"\[\d+\]", tool_result))
+            await self._add_search_indicator(search_count, str(fn_args.get("query", "")))
+            return
+        if fn_name in ("create_file", "write_file", "edit_file", "delete_file"):
+            await self._add_file_action_card(fn_name, tool_result)
+            return
+        if fn_name in ("run_command", "execute_command"):
+            await self._add_command_card(fn_name, fn_args, tool_result)
+            return
+        await self._add_tool_message(fn_name, fn_args, tool_result)
+
     @work(exclusive=True)
-    async def _stream_completion(self, thinking_container: Container) -> None:
-        """Stream completion from llama server in a background worker, handling tool calls."""
+    async def _stream_completion(self) -> None:
+        """Stream completion from llama server in a background worker, handling tool calls.
+
+        Smooth display: The assistant message is mounted ONCE at the start and updated
+        in-place. No mount/remove cycles that cause visual jumps. The user message
+        stays pinned above while the assistant response flows underneath.
+        """
         chat_view = self.query_one("#chat-view")
 
         loop_count = 0
-        # Tool-loop budget is MODEL-DRIVEN: the model decides how many rounds of
-        # tool calls it needs and keeps going until it answers with pure text.
-        # max_tool_loops is only a hard safety guard against a runaway loop —
-        # not a quota. If the guard trips, one final synthesis call still runs
-        # (see below) so the user always gets an actual answer.
-        max_tool_loops = 32
+        # max_tool_loops is a runaway guard, not a quota. Each Plan & Build turn
+        # may run Analyze, Planner, Coder and Reviewer, so the guard is generous.
+        max_tool_loops = 48
 
         # Tool capability gate: sending tool schemas to a model that cannot use
         # them either does nothing (silently ignored) or, on some endpoints,
         # returns a hard 400. Decide once per turn and tell the user why.
-        #
-        # Tool schemas come from the manager's in-memory cache, so this is fast;
-        # but if a warm-up connect pass is still running we wait for it here
-        # (off the UI thread) so the user sees exactly what is happening instead
-        # of a generic spinner.
-        spinner_lbl = self._current_thinking_container
-        if spinner_lbl is not None:
+        if self._stream_spinner:
             try:
-                spinner_lbl.query_one(SpinnerThinking).set_label(self._tool_prep_label())
+                self._stream_spinner.set_label(self._tool_prep_label())
             except Exception:
                 pass
-        turn_tools = await asyncio.to_thread(self._tools_for_active_model)
-        if spinner_lbl is not None:
+        turn_tool_defs = await asyncio.to_thread(self._tools_for_active_model)
+        turn_tools = list(turn_tool_defs)
+        if self._stream_spinner:
             try:
-                spinner_lbl.query_one(SpinnerThinking).set_label("Thinking…")
+                self._stream_spinner.set_label("Thinking…")
             except Exception:
                 pass
+        tools_note = ""
         if self._tools_disabled_notice_pending:
             self._tools_disabled_notice_pending = False
+            tools_note = _TOOLS_UNAVAILABLE_NOTE
             await self._add_system_message(
                 f"[yellow]This model ({self.model_name}) does not support tool calling.[/yellow] "
                 "It will answer from its own knowledge only — no file or terminal tools.\n"
                 "[dim]Switch to a tool-capable model with /models (look for 'tools: yes'), or use /phantombox --routes.[/dim]"
             )
+
+        is_build = self.mode == "build" and bool(turn_tools)
+        phase_order = list(BUILD_PHASE_ORDER) if is_build else []
+        phase_index = 0
+        phase_extra = ""
+        phase_prefix = ""
+        phase_todo_written = False
+        phase_reminder_sent = False
+        self._search_signatures = set()
+        self._skill_search_signatures = set()
+        self._all_tools_used = False
+
+        if is_build:
+            self._build_phase = phase_order[0]
+            phase_extra = BUILD_PHASE_PROMPTS.get(self._build_phase, "")
+            phase_prefix = f"**{phase_label(self._build_phase)} phase**\n\n"
+            # Keep the full starting pool for the later phases, but send only
+            # the analyze schemas now: analyze is prompt-only, with `todo` as
+            # the build-intent signal.
+            turn_tools = self._filter_tool_defs_for_phase(turn_tool_defs, self._build_phase)
+            todo_store.clear_todos(self._todo_scope())
+            todo_store.set_phase(self._todo_scope(), self._build_phase)
+            self.todos = []
+            self._persist_todos()
+            self._update_todo_tag()
+        else:
+            self._build_phase = ""
+
+        # Track the current assistant message widget (updated in place).
+        current_assistant_msg = self._current_assistant_msg
+        if is_build and current_assistant_msg:
+            current_assistant_msg.update_content(phase_prefix)
+        first_token = True
+        full_reply = ""
+        tools_retry_done = False
 
         while loop_count < max_tool_loops:
             if self._stop_requested:
@@ -7198,35 +8160,41 @@ class PhantomChat(App):
             # Context-window gate: refuse (with a specific message) when the
             # conversation needs more tokens than the selected model can hold.
             # Never silently truncate and never touch routing behaviour.
+            suffix = "\n\n".join(part for part in (phase_extra, tools_note) if part)
+            request_messages = self._messages_with_system_suffix(suffix)
             try:
-                ctx_error = check_context_limit(self.model_name, self.messages)
+                ctx_error = check_context_limit(self.model_name, request_messages)
             except Exception:
                 ctx_error = None
             if ctx_error:
                 self._is_generating = False
-                for leftover_id in ("#active-stream-spinner",):
+                # Clean up spinner
+                if self._stream_spinner:
                     try:
-                        await chat_view.query_one(leftover_id).remove()
+                        await self._stream_spinner.remove()
                     except Exception:
                         pass
-                try:
-                    await thinking_container.remove()
-                except Exception:
-                    pass
-                self._current_thinking_container = None
+                    self._stream_spinner = None
+                # Errors are not assistant replies: drop the empty assistant
+                # bubble and show the error as a system row only.
+                if current_assistant_msg:
+                    try:
+                        await current_assistant_msg.remove()
+                    except Exception:
+                        pass
+                self._current_assistant_msg = None
+                self._update_status_model()
                 await self._add_system_message(f"[red]{ctx_error}[/red]")
                 break
             loop_count += 1
             full_reply = ""
-            current_assistant_msg: ChatMessage | None = None
-            first_token = True
             tool_calls_dict: Dict[int, Dict[str, Any]] = {}
 
             try:
                 async for delta in stream_chat_deltas(
                     self.model_name,
                     self.port,
-                    self.messages,
+                    request_messages,
                     turn_tools,
                 ):
                     if self._stop_requested:
@@ -7285,48 +8253,33 @@ class PhantomChat(App):
                     content_chunk = content_chunk if content_chunk else None
                     if content_chunk:
                         if first_token:
-                            await thinking_container.remove()
                             first_token = False
-                            current_assistant_msg = ChatMessage(
-                                self.assistant_name,
-                                "",
-                                "assistant",
-                                sender_color=self.assistant_color,
-                            )
-                            await chat_view.mount(current_assistant_msg)
-
-                            # Keep an active streaming indicator spinner directly below message so users see ongoing stream / lag
-                            stream_spinner = SpinnerThinking(color=self.assistant_color, label_text="Generating…", id="active-stream-spinner")
-                            await chat_view.mount(stream_spinner)
-                            self._current_thinking_container = stream_spinner
+                            # Update spinner to show generating state
+                            if self._stream_spinner:
+                                try:
+                                    self._stream_spinner.set_label("Generating…")
+                                except Exception:
+                                    pass
 
                         full_reply += content_chunk
                         if current_assistant_msg:
-                            current_assistant_msg.update_content(full_reply)
-                        chat_view.scroll_end(animate=False)
+                            current_assistant_msg.update_content(phase_prefix + full_reply)
+                        self._follow_latest(chat_view)
 
-                # Remove the active stream spinner once the model finishes streaming this chunk
-                if self._current_thinking_container and self._current_thinking_container.id == "active-stream-spinner":
+                # Stream chunk finished - remove the streaming spinner
+                if self._stream_spinner:
                     try:
-                        await self._current_thinking_container.remove()
+                        await self._stream_spinner.remove()
                     except Exception:
                         pass
-                    self._current_thinking_container = None
+                    self._stream_spinner = None
 
                 if self._stop_requested:
                     if full_reply:
                         self.messages.append({"role": "assistant", "content": full_reply})
-                    # Purge every leftover spinner so nothing keeps animating
-                    try:
-                        await chat_view.query_one("#active-stream-spinner").remove()
-                    except Exception:
-                        pass
-                    try:
-                        await thinking_container.remove()
-                    except Exception:
-                        pass
+                    if current_assistant_msg:
+                        self._current_assistant_msg = None
                     self._is_generating = False
-                    self._current_thinking_container = None
                     self._update_status_model()
                     break
 
@@ -7335,13 +8288,10 @@ class PhantomChat(App):
                 if tool_calls_dict:
                     if self._stop_requested:
                         self._is_generating = False
-                        self._current_thinking_container = None
+                        if current_assistant_msg:
+                            self._current_assistant_msg = None
                         self._update_status_model()
                         break
-                    try:
-                        await thinking_container.remove()
-                    except Exception:
-                        pass
 
                     calls_list = list(tool_calls_dict.values())
                     self.messages.append({
@@ -7350,7 +8300,9 @@ class PhantomChat(App):
                         "tool_calls": calls_list,
                     })
 
-                    # Execute each tool call
+                    phase_allowed = self._phase_allowed_names(self._build_phase) if is_build else None
+
+                    # Execute each tool call - tool cards mount BELOW the assistant message
                     for tc in calls_list:
                         fn_name = tc["function"]["name"]
                         raw_args_str = tc["function"]["arguments"]
@@ -7359,60 +8311,55 @@ class PhantomChat(App):
                         except Exception:
                             fn_args = {}
 
-                        is_allowed, reason, req = check_tool_permission(fn_name, fn_args)
+                        blocked_reason: Optional[str] = None
+                        if phase_allowed is not None and fn_name not in phase_allowed:
+                            blocked_reason = (
+                                f"Error: '{fn_name}' is not available in the "
+                                f"{phase_label(self._build_phase)} phase. Finish this phase "
+                                "and the next phase will have the right tools."
+                            )
+                        if blocked_reason is None:
+                            blocked_reason = self._discovery_guard(fn_name, fn_args)
 
-                        if req == "denied":
-                            tool_result = f"Error: Tool execution denied by configuration scope. ({reason})"
-                            if fn_name != "internet_search":
-                                await self._add_system_message(f"[red]Tool '{fn_name}' denied: {reason}[/red]")
-                        elif req == "needs_confirmation":
-                            # Ask user for permission
-                            confirmed, custom_reply = await self._ask_user_permission(fn_name, fn_args)
-                            if confirmed:
-                                tool_result = execute_tool(fn_name, fn_args, provider_or_model=self.model_name)
-                                if fn_name == "internet_search":
-                                    search_count = 0
-                                    match = re.search(r"\((\d+)\s+pages found\)", tool_result)
-                                    if match:
-                                        search_count = int(match.group(1))
-                                    else:
-                                        search_count = len(re.findall(r"\[\d+\]", tool_result))
-                                    query_str = fn_args.get("query", "")
-                                    await self._add_search_indicator(search_count, query_str)
-                                else:
-                                    if fn_name in ("create_file", "write_file", "edit_file", "delete_file"):
-                                        await self._add_file_action_card(fn_name, tool_result)
-                                    elif fn_name in ("run_command", "execute_command"):
-                                        await self._add_command_card(fn_name, fn_args, tool_result)
-                                    else:
-                                        await self._add_tool_message(fn_name, fn_args, tool_result)
-                            else:
-                                if custom_reply:
-                                    tool_result = f"User responded instead of approving tool: {custom_reply}"
-                                    await self._add_system_message(f"Tool '{fn_name}' skipped. User responded: '{custom_reply}'")
-                                else:
-                                    tool_result = "Tool execution rejected by user."
-                                    await self._add_system_message(f"Tool '{fn_name}' was rejected by user.")
+                        if blocked_reason is not None:
+                            tool_result = blocked_reason
+                            await self._add_system_message(f"[yellow]{blocked_reason}[/yellow]")
                         else:
-                            # Auto-approved
-                            tool_result = execute_tool(fn_name, fn_args, provider_or_model=self.model_name)
-                            if fn_name == "internet_search":
-                                # Count search result pages returned (parsed from actual tool result output)
-                                search_count = 0
-                                match = re.search(r"\((\d+)\s+pages found\)", tool_result)
-                                if match:
-                                    search_count = int(match.group(1))
+                            is_allowed, reason, req = check_tool_permission(fn_name, fn_args)
+
+                            if req == "denied":
+                                tool_result = f"Error: Tool execution denied by configuration scope. ({reason})"
+                                if fn_name != "internet_search":
+                                    await self._add_system_message(f"[red]Tool '{fn_name}' denied: {reason}[/red]")
+                            elif req == "needs_confirmation":
+                                confirmed, custom_reply = await self._ask_user_permission(fn_name, fn_args)
+                                if confirmed:
+                                    tool_result = self._run_tool_call(fn_name, fn_args, phase_allowed)
+                                    await self._render_tool_step(fn_name, fn_args, tool_result)
                                 else:
-                                    search_count = len(re.findall(r"\[\d+\]", tool_result))
-                                query_str = fn_args.get("query", "")
-                                await self._add_search_indicator(search_count, query_str)
+                                    if custom_reply:
+                                        tool_result = f"User responded instead of approving tool: {custom_reply}"
+                                        await self._add_system_message(f"Tool '{fn_name}' skipped. User responded: '{custom_reply}'")
+                                    else:
+                                        tool_result = "Tool execution rejected by user."
+                                        await self._add_system_message(f"Tool '{fn_name}' was rejected by user.")
                             else:
-                                if fn_name in ("create_file", "write_file", "edit_file", "delete_file"):
-                                    await self._add_file_action_card(fn_name, tool_result)
-                                elif fn_name in ("run_command", "execute_command"):
-                                    await self._add_command_card(fn_name, fn_args, tool_result)
-                                else:
-                                    await self._add_tool_message(fn_name, fn_args, tool_result)
+                                tool_result = self._run_tool_call(fn_name, fn_args, phase_allowed)
+                                await self._render_tool_step(fn_name, fn_args, tool_result)
+
+                        if fn_name == "todo":
+                            if str(fn_args.get("action", "")).strip().lower() in ("write", "update", "set", "rewrite"):
+                                phase_todo_written = True
+                            self._refresh_todos()
+                            self._persist_todos()
+
+                        if fn_name in META_TOOL_NAMES:
+                            turn_tool_defs = self._activate_discovered_tools(
+                                turn_tool_defs,
+                                tool_result,
+                                self._build_phase if is_build else None,
+                            )
+                            turn_tools = list(turn_tool_defs)
 
                         self.messages.append({
                             "role": "tool",
@@ -7423,37 +8370,52 @@ class PhantomChat(App):
                     # Auto-save after each tool result
                     await self._auto_save_session()
 
-                    # Create a new thinking container for the follow-up generation
-                    try:
-                        stale_row = chat_view.query_one("#thinking-row-1")
-                        await stale_row.remove()
-                    except Exception:
-                        pass
-                    asst_header = Static(f"● {self.assistant_name}", classes="message-header")
-                    if self.assistant_color:
-                        asst_header.styles.color = self.assistant_color
-                    thinking_container = Container(
-                        asst_header,
-                        SpinnerThinking(color=self.assistant_color, label_text="Synthesizing…"),
-                        id="thinking-row-1",
-                        classes="message-row role-assistant",
-                    )
-                    await chat_view.mount(thinking_container)
-                    chat_view.scroll_end(animate=False)
+                    # Update the assistant message to show "Synthesizing..." state.
+                    # The spinner carries that label; never put Rich markup in an
+                    # assistant message body because it renders as Markdown.
+                    if current_assistant_msg:
+                        current_assistant_msg.update_content(
+                            phase_prefix + full_reply
+                        )
+
+                    # Show spinner for synthesis phase
+                    self._stream_spinner = SpinnerThinking(color=self.assistant_color, label_text="Synthesizing…", id="active-stream-spinner")
+                    await chat_view.mount(self._stream_spinner)
+                    self._follow_latest(chat_view)
 
                     # Loop back to get model's interpretation of tool results
                     continue
 
                 # Normal text completion (no tool calls)
-                if first_token:
-                    await thinking_container.remove()
-                    current_assistant_msg = ChatMessage(
-                        self.assistant_name,
-                        "(empty response)",
-                        "assistant",
-                        sender_color=self.assistant_color,
+                if (
+                    is_build
+                    and self._build_phase != "analyze"
+                    and not phase_todo_written
+                    and not phase_reminder_sent
+                ):
+                    phase_reminder_sent = True
+                    phase_extra = (
+                        BUILD_PHASE_PROMPTS.get(self._build_phase, "")
+                        + "\n\nSTOP: call `todo(action='write', phase='"
+                        + self._build_phase
+                        + "', items=[...])` now. This phase cannot finish until you rewrite "
+                        "the task list."
                     )
-                    await chat_view.mount(current_assistant_msg)
+                    if current_assistant_msg:
+                        # No Rich markup here: assistant bodies are Markdown.
+                        current_assistant_msg.update_content(phase_prefix + full_reply)
+                    self._stream_spinner = SpinnerThinking(
+                        color=self.assistant_color,
+                        label_text="Waiting for task list…",
+                        id="active-stream-spinner",
+                    )
+                    await chat_view.mount(self._stream_spinner)
+                    self._follow_latest(chat_view)
+                    continue
+
+                if first_token and not full_reply:
+                    if current_assistant_msg:
+                        current_assistant_msg.update_content(phase_prefix + "(empty response)")
 
                 # Exactly one attribution line for a routed turn (see
                 # _split_router_imprint: the textual footer was already stripped).
@@ -7476,8 +8438,56 @@ class PhantomChat(App):
                 # Auto-save after assistant response
                 await self._auto_save_session()
 
+                # Analyze only advances when it opened the task ledger. With no
+                # todo write the assistant asked for a concrete instruction, so
+                # this is the final reply for the turn; do not start planning.
+                analyze_declined = (
+                    is_build
+                    and self._build_phase == "analyze"
+                    and not phase_todo_written
+                )
+
+                # Hand the turn to the next Plan & Build phase.
+                if is_build and not analyze_declined and phase_index < len(phase_order) - 1:
+                    self._current_assistant_msg = None
+                    phase_index += 1
+                    self._build_phase = phase_order[phase_index]
+                    phase_extra = BUILD_PHASE_PROMPTS.get(self._build_phase, "")
+                    phase_prefix = f"**{phase_label(self._build_phase)} phase**\n\n"
+                    phase_todo_written = False
+                    phase_reminder_sent = False
+                    self._search_signatures = set()
+                    self._skill_search_signatures = set()
+                    self._all_tools_used = False
+                    todo_store.clear_todos(self._todo_scope())
+                    todo_store.set_phase(self._todo_scope(), self._build_phase)
+                    self.todos = []
+                    self._persist_todos()
+                    self._update_todo_tag()
+                    turn_tool_defs = self._filter_tool_defs_for_phase(turn_tool_defs, self._build_phase)
+                    turn_tools = list(turn_tool_defs)
+
+                    current_assistant_msg = ChatMessage(
+                        self.assistant_name,
+                        phase_prefix,
+                        "assistant",
+                        sender_color=self.assistant_color,
+                    )
+                    await chat_view.mount(current_assistant_msg)
+                    self._current_assistant_msg = current_assistant_msg
+                    first_token = True
+                    full_reply = ""
+                    self._stream_spinner = SpinnerThinking(
+                        color=self.assistant_color,
+                        label_text="Thinking…",
+                        id="active-stream-spinner",
+                    )
+                    await chat_view.mount(self._stream_spinner)
+                    self._follow_latest(chat_view)
+                    continue
+
                 self._is_generating = False
-                self._current_thinking_container = None
+                self._current_assistant_msg = None
                 self._update_status_model()
 
                 # If in phantombox/subagents mode or session subagent active, ensure session_subagent is active
@@ -7534,7 +8544,7 @@ class PhantomChat(App):
                                 if valid_items:
                                     sugg_widget = SuggestionsRow(self.session_subagent, valid_items)
                                     await chat_view.mount(sugg_widget)
-                                    chat_view.scroll_end(animate=False)
+                                    self._follow_latest(chat_view)
                         except Exception:
                             await self._add_system_message(
                                 f"[dim yellow]It appears your subagent [bold]{self.session_subagent}[/bold] is returning an invalid response, "
@@ -7544,49 +8554,91 @@ class PhantomChat(App):
                 break
 
             except Exception as e:
+                if (
+                    turn_tools
+                    and not tools_retry_done
+                    and first_token
+                    and not full_reply
+                    and _looks_like_tool_payload_error(e)
+                ):
+                    # Unknown-capability endpoints get one chance with schemas.
+                    # If the endpoint rejects them, drop tools and retry once so
+                    # the turn still produces an answer instead of a hard error.
+                    tools_retry_done = True
+                    turn_tools = []
+                    tools_note = _TOOLS_UNAVAILABLE_NOTE
+                    is_build = False
+                    phase_extra = ""
+                    phase_prefix = ""
+                    await self._add_system_message(
+                        "[yellow]The endpoint rejected the tool schemas; retrying this turn without tools.[/yellow]"
+                    )
+                    continue
+
                 self._is_generating = False
-                # Remove EVERY leftover spinner (thinking row + streaming spinner)
-                # so nothing animates after the model finishes or hits an error.
-                for leftover_id in ("#active-stream-spinner",):
+                # Clean up spinner
+                if self._stream_spinner:
                     try:
-                        await chat_view.query_one(leftover_id).remove()
+                        await self._stream_spinner.remove()
                     except Exception:
                         pass
-                try:
-                    await thinking_container.remove()
-                except Exception:
-                    pass
-                self._current_thinking_container = None
+                    self._stream_spinner = None
+                # Errors are not assistant replies. Drop an empty assistant
+                # bubble; keep a partial answer if one was already streamed.
+                # The error itself is shown as a system row only.
+                if current_assistant_msg and not full_reply:
+                    try:
+                        await current_assistant_msg.remove()
+                    except Exception:
+                        pass
+                self._current_assistant_msg = None
+                # Move pinned user message to chat history even on error
+                await self._finalize_pinned_message()
                 if not self._stop_requested:
                     await self._add_system_message(f"[red]Error communicating with model: {e}[/red]")
                 break
 
         self._is_generating = False
-        self._current_thinking_container = None
+        self._current_assistant_msg = None
+        self._build_phase = ""
+        try:
+            todo_store.set_phase(self._todo_scope(), "")
+            self.todos = todo_store.get_items(self._todo_scope())
+            self._persist_todos()
+        except Exception:
+            pass
         self._update_status_model()
+
+        # Move pinned user message to chat history
+        await self._finalize_pinned_message()
+
+        # Clean up any leftover spinner
+        if self._stream_spinner:
+            try:
+                await self._stream_spinner.remove()
+            except Exception:
+                pass
+            self._stream_spinner = None
 
         # Model-driven tool loops (max_tool_loops is only a runaway guard): if the
         # guard tripped while the last message is still a tool result, run ONE
         # final synthesis call so the user always receives an actual answer.
         if loop_count >= max_tool_loops and self.messages and self.messages[-1].get("role") == "tool" and not self._stop_requested:
             try:
-                thinking_container = Container(
-                    Static(f"● {self.assistant_name}", classes="message-header"),
-                    SpinnerThinking(color=self.assistant_color, label_text="Synthesizing…"),
-                    id="thinking-row-1",
-                    classes="message-row role-assistant",
+                # Mount a temporary synthesis message (will be replaced by actual content)
+                synthesis_msg = ChatMessage(
+                    self.assistant_name,
+                    "",
+                    "assistant",
+                    sender_color=self.assistant_color,
                 )
-                try:
-                    stale_row = chat_view.query_one("#thinking-row-1")
-                    await stale_row.remove()
-                except Exception:
-                    pass
-                await chat_view.mount(thinking_container)
-                chat_view.scroll_end(animate=False)
+                await chat_view.mount(synthesis_msg)
+                self._stream_spinner = SpinnerThinking(color=self.assistant_color, label_text="Synthesizing…", id="active-stream-spinner")
+                await chat_view.mount(self._stream_spinner)
+                self._follow_latest(chat_view)
 
                 full_reply = ""
                 first_token = True
-                current_assistant_msg: ChatMessage | None = None
                 tool_calls_dict: Dict[int, Dict[str, Any]] = {}
 
                 # stream_chat_deltas is imported at module level; do NOT re-import
@@ -7597,7 +8649,7 @@ class PhantomChat(App):
                     model_identifier=self.model_name,
                     local_port=self.port,
                     messages=self.messages,
-                    tools=self.tools,
+                    tools=turn_tools,
                 ):
                     # Safety-guard synthesis stays pure text: any further tool
                     # calls are dropped here (this branch only runs when the
@@ -7609,29 +8661,26 @@ class PhantomChat(App):
                         continue
                     if first_token:
                         first_token = False
-                        try:
-                            await thinking_container.remove()
-                        except Exception:
-                            pass
-                        current_assistant_msg = ChatMessage(self.assistant_name, "", "assistant", sender_color=self.assistant_color)
-                        await chat_view.mount(current_assistant_msg)
-                    if current_assistant_msg:
-                        await current_assistant_msg.append_content(content)
                     full_reply += content
+                    if synthesis_msg:
+                        synthesis_msg.update_content(full_reply)
+                    self._follow_latest(chat_view)
 
                 if not full_reply:
                     if first_token:
-                        try:
-                            await thinking_container.remove()
-                        except Exception:
-                            pass
-                        current_assistant_msg = ChatMessage(self.assistant_name, "(empty response)", "assistant", sender_color=self.assistant_color)
-                        await chat_view.mount(current_assistant_msg)
+                        synthesis_msg.update_content("(empty response)")
 
                 from phantombox.subagents import clean_message_for_subagent
                 self.messages.append({"role": "assistant", "content": clean_message_for_subagent(full_reply)})
             except Exception:
                 pass
+            finally:
+                if self._stream_spinner:
+                    try:
+                        await self._stream_spinner.remove()
+                    except Exception:
+                        pass
+                    self._stream_spinner = None
 
     async def _ask_user_permission(self, fn_name: str, fn_args: Dict[str, Any]) -> tuple[bool, str]:
         """Prompt user in chat log and await yes/y/no/n or a custom reply."""

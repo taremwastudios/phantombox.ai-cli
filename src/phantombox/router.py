@@ -771,6 +771,18 @@ async def stream_router_completion(
         od_pid, od_mid = split_route_id(overdrive_full)
         full_queue.append((od_pid, od_mid, True))
     else:
+        # Mode gate: the active task mode may only be served by models that
+        # clear its benchmark bar. Applied to the whole verified table (like the
+        # provider/exclude filters) so a pinned or overdrive route cannot leak an
+        # unqualified model into a gated mode.
+        from phantombox.modes import DEFAULT_MODE, filter_models_for_mode
+
+        mode = str(load_config().get("mode", DEFAULT_MODE) or DEFAULT_MODE)
+        mode_allowed, mode_rejected = filter_models_for_mode(
+            mode, [f"{v.get('provider', '')}:{v.get('model_id', '')}" for v in verified]
+        )
+        mode_allowed_set = set(mode_allowed)
+
         # Candidates = every verified route that survives the active filters.
         # Applying the filters to the *whole* table (rather than only to the tail)
         # means a pinned route can never bypass --routes provider / exclude.
@@ -786,6 +798,8 @@ async def stream_router_completion(
             if _is_excluded(f"{pid_v}/{mid_v}", excluded_set):
                 continue
             if provider_filter and pid_v.lower() != provider_filter:
+                continue
+            if mode_rejected and f"{pid_v}:{mid_v}" not in mode_allowed_set:
                 continue
             seen_routes.add(key)
             candidates.append((pid_v, mid_v, True))
@@ -826,6 +840,8 @@ async def stream_router_completion(
             reasons.append(f"{len(excluded_set)} user-excluded")
         if provider_filter:
             reasons.append(f"provider filter '{provider_filter}'")
+        if mode_rejected:
+            reasons.append(f"{len(mode_rejected)} below the {mode} mode benchmark gate")
         extra = f" (filtered by: {', '.join(reasons)})" if reasons else ""
         yield {"content": f"[red]No models available across connected providers to route through{extra}.[/red]"}
         return

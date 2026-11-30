@@ -33,6 +33,29 @@ Smaller models can be prone to hallucination (e.g. inventing tool outputs or cla
 4. **Internet search for facts**: When uncertain about facts, documentation, or recent events, models call `internet_search`.
 5. **Run terminal processes**: When executing tests, scripts, builds, or system processes, models invoke `run_command`.
 
+### Dynamic Tool Discovery (Plan & Build)
+Build mode no longer sends the whole toolbox on every turn. The model starts with five small control tools:
+
+- **`search_tools`**: search by capability keywords (e.g. `["read file"]`, `["run tests"]`, `["git", "diff"]`). Matched tools become callable on the next step.
+- **`all_tools`**: one-shot fallback for the full catalog when a search finds nothing.
+- **`search_skill`** / **`load_skill`**: find and read one skill playbook.
+- **`todo`**: the Analyze/Planner/Coder/Reviewer task ledger.
+
+If a capability is absent from `all_tools`, the model is instructed to say it does not exist and offer an alternative instead of looping on search. Repeated searches for the same keywords are blocked by the runtime.
+
+### Skills
+Skill playbooks live in `src/phantombox/skills/<name>/skill.md`. The first batch covers code generation, explanation, debugging, refactoring, review, tests, documentation, APIs, databases and regex. Adding a new directory with a `skill.md` makes it searchable after a restart, without a code change. Only a skill the model explicitly loads contributes its full instructions to context.
+
+### Plan & Build Phases and Tasks
+Build mode runs the selected model through four phases in one turn:
+
+1. **Analyze** - reads the user's request first. If it contains a concrete build instruction, it opens the task list and moves to planning; if not (for example, just "hello"), it asks for the specific thing to build and stops.
+2. **Planner** - reads the existing code, rewrites the task list, and produces a short plan.
+3. **Coder** - implements the plan, updating the task list as steps complete and verifying with real commands.
+4. **Reviewer** - inspects the result, rewrites the task list for review, and reports findings by severity without editing.
+
+The prompt-box footer shows `Planner · Tasks 2/5 ◑` while the turn runs; click it (or run `/tasks`) to open the list.
+
 ### Settings & Controls
 Inside chat, you can configure permissions, search, thinking, and generation controls:
 - `/settings` - Open interactive permissions & tool scope settings

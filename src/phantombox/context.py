@@ -58,6 +58,13 @@ MODEL_CONTEXT_WINDOWS: Dict[str, int] = {
 DEFAULT_FALLBACK_CONTEXT = 32_768
 
 
+# Exact overrides that must win over any provider-reported catalog value.
+# deepseek-v4.1-flash-1017 (Opassum) runs with a 1M-token window.
+MODEL_CONTEXT_OVERRIDES: Dict[str, int] = {
+    "deepseek-v4.1-flash-1017": 1_000_000,
+}
+
+
 def _provider_context_lengths() -> Dict[str, int]:
     """Context lengths reported live by provider catalog endpoints, if any.
 
@@ -89,6 +96,11 @@ def get_model_context_limit(model_identifier: str) -> int:
     # current hosted models support up to 1M tokens, so use that as the
     # fallback. A provider-reported value below still wins.
     is_nvidia = raw_identifier.startswith("nvidia:") or raw_identifier.startswith("nvidia/")
+
+    # Explicit local overrides win over provider-reported values so a vendor's
+    # stale or conservative catalog number cannot shrink a known window.
+    if clean in MODEL_CONTEXT_OVERRIDES:
+        return MODEL_CONTEXT_OVERRIDES[clean]
 
     # Provider-supplied context length wins over hardcoded defaults (exact id,
     # then substring match against reported ids).

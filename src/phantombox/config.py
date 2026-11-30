@@ -21,6 +21,7 @@ SESSION_SCOPED_KEYS = {
     "custom_auto_approve_tools",
     "enable_internet_search",
     "enable_thinking",
+    "mode",
 }
 
 _ACTIVE_SESSION_ID: str | None = None
@@ -67,6 +68,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_internet_search": True,
     # Model thinking / internal deep reasoning directive toggle
     "enable_thinking": False,
+    # Task mode (chat | learn | ask | debug | review | build). Each mode gates
+    # which models may be selected; see phantombox.modes.
+    "mode": "build",
     # External cloud LLM providers: provider_id -> {"api_key": "...", "enabled": True}
     "providers": {},
     # PhantomBox Server configuration
