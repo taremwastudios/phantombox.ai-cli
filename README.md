@@ -6,12 +6,14 @@ Local-first offline AI runtime.
 
 ```bash
 pipx install git+https://github.com/taremwastudios/phantombox.ai-cli.git
+```
 
 Usage
+```
 phantombox setup
 phantombox pull <model-url>
 phantombox chat <model>
-
+```
 
 ## Tools & Internet Search
 
@@ -24,6 +26,8 @@ Active models in phantombox chat have access to local workspace tools and live i
 - **`write_file`**: Overwrite or write complete content to a file.
 - **`edit_file`**: In-place text replacement in an existing file.
 - **`run_command`**: Execute a shell or terminal process safely inside `phantombox-dir`.
+
+Additional built-in tools: `search_files` (grep-style content search), `get_file_info`, `copy_file`, `move_file`, `delete_file`, `compress_archive`, `extract_archive`, `git_status` / `git_diff` / `git_log` / `git_commit` / `git_branch` / `git_checkout`, `run_python`, `run_node`, `web_fetch`, `get_weather`, `get_system_info`, `check_port`, `get_env`, `calculate`, `convert_units`, `timezone_convert`, `generate_uuid`, `hash_text`, `get_current_datetime`, `todo`, `memory`, and `call_subagent`.
 
 ### How Models Use Tools
 Smaller models can be prone to hallucination (e.g. inventing tool outputs or claiming to have saved files when they only printed markdown code blocks). Phantombox enforces strict system prompt instructions:
@@ -46,6 +50,22 @@ If a capability is absent from `all_tools`, the model is instructed to say it do
 ### Skills
 Skill playbooks live in `src/phantombox/skills/<name>/skill.md`. The first batch covers code generation, explanation, debugging, refactoring, review, tests, documentation, APIs, databases and regex. Adding a new directory with a `skill.md` makes it searchable after a restart, without a code change. Only a skill the model explicitly loads contributes its full instructions to context.
 
+### Task Modes (`/mode`)
+Every mode is a job category with its own persona, system prompt and toolbox. Switch with `/mode <name>` or `/mode --list`:
+
+| Mode | Gate | Toolbox | Purpose |
+|------|------|---------|---------|
+| **Chat** | ungated | `internet_search` | Friendly general conversation, any model |
+| **Learn** | benchmark ≥ 70 | `read_file` | Senior-engineer explanations of code, systems and ideas |
+| **Ask** | ungated | none | Quick direct answers with no machine access |
+| **Debug** | benchmark ≥ 70 | read + `run_command` + `edit_file` | Find why something is broken and prove the fix |
+| **Review** | benchmark ≥ 70 | read-only | Severity-graded critique with `path:line` citations |
+| **Build** (default) | ungated, score-labelled | full catalog | Plan & Build: Analyze → Planner → Coder → Reviewer |
+
+- Gated modes use SWE-bench / MMLU-Pro scores: a cloud model is only selectable when its recorded score clears the threshold; unranked models never qualify and unranked is reported honestly, never guessed.
+- Build labels every cloud model Recommended / Medium / Poor / Not Recommended from its benchmark so the trade-off is visible.
+- `/tasks` (or clicking Tasks in the prompt box) shows the Plan & Build task ledger during a build turn.
+
 ### Plan & Build Phases and Tasks
 Build mode runs the selected model through four phases in one turn:
 
@@ -59,17 +79,20 @@ The prompt-box footer shows `Planner · Tasks 2/5 ◑` while the turn runs; clic
 ### Settings & Controls
 Inside chat, you can configure permissions, search, thinking, and generation controls:
 - `/settings` - Open interactive permissions & tool scope settings
-- `/settings search <on|off>` - Toggle live internet search
+- `/settings search <on|off>` (or `/search on|off`) - Toggle live internet search
 - `/stop` (or press `Esc`) - Stop the model from answering immediately
 - `/models --thinking <yes|no>` - Toggle deep reasoning / thinking mode (or `/thinking yes|no`)
+- `/compress` - Summarize the conversation into a compact context block
+- `/clear` (or `/clear --keep-context`) - Reset the conversation, optionally keeping context
 - Sending a new message while the model is replying automatically interrupts the previous answer and starts processing the new prompt.
 
-## MCP & External Model Providers
+## Cloud Model Providers (`/providers`)
 
 Connect cloud AI model providers directly into Phantombox chat:
-- **Command**: Run `/mcp --connect` in chat to open the external provider connection modal.
+- **Command**: Run `/providers --connect` in chat to open the provider connection modal.
 - **Supported Providers**:
-  - **OpenRouter**: Access 200+ models (Claude 3.7/3.5, GPT-4o, Llama 3.3, DeepSeek R1, Qwen 2.5)
+  - **PhantomBox Router**: no key required, zero-friction Smart Router (see below)
+  - **OpenRouter**: 200+ models (Claude, GPT-4o, Llama 3.3, DeepSeek R1, Qwen 2.5)
   - **Groq**: Ultra-fast LPU inference (Llama 3.3 70B, DeepSeek R1 Distill, Mixtral)
   - **Anthropic Claude**: Claude 3.7 Sonnet, Claude 3.5 Sonnet, Claude 3.5 Haiku
   - **OpenAI**: GPT-4o, GPT-4o-mini, o1, o3-mini
@@ -79,15 +102,14 @@ Connect cloud AI model providers directly into Phantombox chat:
   - **Mistral AI**: Mistral Large, Codestral
 
 ### How to Connect & Switch Models
-1. In chat, type `/mcp --connect`.
+1. In chat, type `/providers --connect`.
 2. Select any provider from the list and press `Enter`.
 3. Paste your API key and press `Enter` to save (or click Disconnect to remove a key).
 4. Type `/models` to open the model picker. The connected provider's model catalog will be populated alongside your local models.
 5. Select any model to switch to it immediately. The prompt box footer status indicator will update to show the active model (e.g. `● openrouter/claude-3.7-sonnet` or `● groq/llama-3.3-70b-versatile`).
 
-
 ### Expanded Providers
-The following additional providers are now available via `/mcp --connect`:
+The following additional providers are also available via `/providers --connect`:
 - **AionLabs**: Specialized AI cloud inference (`aionlabs`)
 - **Baseten**: Truss and vLLM production endpoints (`baseten`)
 - **Azure AI**: Azure OpenAI and Model Catalog (`azure`)
@@ -104,8 +126,12 @@ The following additional providers are now available via `/mcp --connect`:
 - **DeepInfra**: Fast serverless inference for open LLMs (`deepinfra`)
 - **SiliconFlow**: SiliconCloud high-speed open-model inference (`siliconflow`)
 - **Sunbird AI**: African-language Sunflower models for Luganda, Swahili & more (`sunbird`)
-- **Fikra Code**: Kenyan AI gateway with OpenAI-compatible inference (`https://api.fikraapi.co.ke/v1`, id `fikracode`)
+- **Fikra Code**: Kenyan AI gateway with OpenAI-compatible inference at `https://api.fikraapi.co.ke/v1` (`fikracode`)
 - **Opassum**: OpenAI-compatible AI gateway with a live model catalog (`opassum`)
+
+Provider management commands:
+- `/providers list` - list connected providers, key status and model counts
+- `/providers --refresh` - re-fetch model catalogs now (bypasses the 24h cache)
 
 ### Chat Command & Context Usage Marker
 - Run `phantombox chat` without arguments to launch directly. If a local model is running, it connects automatically; otherwise, it opens with `(no model selected)`.
@@ -128,19 +154,25 @@ PhantomBox features a built-in LAN/Hotspot AI Server that exposes your local and
 2. **Network Discovery**:
    - Automatic UDP Broadcast Beacon (port 8444) allows mobile clients on the same WiFi or hotspot to auto-discover the desktop server without manually typing IP addresses.
    - Can be toggled on/off with `/server discoverable <on|off>`.
+   - `/server scan [--global]` scans the network for other PhantomBox servers and shows device type.
 3. **Cross-Server Chaining**:
    - Use `/server --connect <host:port> [user] [pass]` to link multiple laptops and desktops together, sharing model catalogs across machines.
+4. **Signup Auth Modes**:
+   - `/server config <open|approval|email>` sets how new users sign up on this host; `/server user --approvals` reviews pending signups.
 
 ### Commands in Chat:
 - `/server`: View current server status, LAN IP address, registered users, and discovery state.
 - `/server start [port]`: Start the LAN server (default port 8443).
 - `/server close` (or `/server stop`): Stop and shut down the server.
+- `/server logs [-n 50]`: View recent server log lines.
 - `/server user <username> <password> <all|regular|use-only>`: Create or update a user with privilege level.
 - `/server user rm <username>`: Delete a user.
+- `/server user --approvals`: View and approve/deny pending signups.
 - `/server users`: List all registered users.
 - `/server discoverable <on|off>`: Toggle network broadcast discovery.
-- `/server --discover`: Scan the local network for other PhantomBox servers.
+- `/server scan [--global]`: Scan the local network for other PhantomBox servers.
 - `/server --connect <host:port> <user> <pass>`: Connect to another PhantomBox server.
+- `/server sign-out`: End a remote session.
 - `/server remotes`: List connected remote servers.
 - `/server --signature`: Show Server Integrity Signature status (asks for the signature password on return).
 - `/server --signature setup`: Create the digital signature (one-time password, asked on first run).
@@ -156,6 +188,7 @@ When Server Integrity Signature is chosen as the security measure: the app asks 
 - `phantombox server user <username> <password> [--privilege all|regular|use-only]`
 - `phantombox server users`
 - `phantombox server status`
+- `phantombox server logs [--tail 50]`
 
 
 ## Subagents Architecture (/subagents)
@@ -173,10 +206,18 @@ PhantomBox supports configuring specialized subagents (local or cloud models) wi
 - `/subagents auto <nickname>`: Attach a subagent to assist the current chat session.
 - Models can autonomously delegate tasks, terminal executions, or file operations to subagents via the built-in `call_subagent(nickname, task)` tool.
 
+## Identity & Core API Keys
+
+- `/user --signin` - Sign in via terminal with PhantomBox Identity.
+- `/user --color <color>` - Set your display-name color (e.g. `/user --color cyan`).
+- `/logout` (or `/logout`) - Revoke the session server-side and clear stored credentials.
+- `/api keys` - Manage Core API keys (`create`, `delete <id>`, `--help`); must be signed in.
+
 ## Chat Session Persistence (/chat)
 
 - `/chat save [name]`: Save the current chat conversation into a persistent session file.
 - `/chat restore`: Opens an interactive session dialog listing all saved chats. Pressing `Enter` restores the chosen session, and pressing `d` deletes the highlighted session from disk.
+- Sessions launch with automatic restore; `phantombox --no-restore` skips it.
 
 ## Model Tools: Move & Delete Files
 - **`move_file(source_path, destination_path)`**: Move or rename any file or directory inside `phantombox-dir`.
@@ -188,7 +229,7 @@ PhantomBox supports configuring specialized subagents (local or cloud models) wi
 The Smart Router is PhantomBox's signature zero-friction intelligence engine. Instead of manually testing dozens of cloud models or providers to see which keys have quota or return a `200 OK`, users select `phantombox/router`:
 
 ### How It Works:
-1. **Zero-Key Entry**: Listed under `/mcp --connect` as the `PhantomBox Router` (requires no API key).
+1. **Zero-Key Entry**: Listed under `/providers --connect` as the `PhantomBox Router` (requires no API key).
 2. **Automated Ping & Fallback**:
    - Gathers all connected cloud providers (OpenRouter, Groq, Claude, OpenAI, Gemini, Qwen, DeepSeek, Mistral, etc.).
    - Dispatches requests across candidate models until a responsive `200 OK` model is found.
@@ -223,7 +264,7 @@ In addition to `phantombox/router`, PhantomBox provides `phantombox/subagents` a
 
 ## Provider & Model Icons
 
-Provider and model rows show a small colored icon rendered from the bundled PNGs:
+Provider and model rows show a small colored icon rendered from the bundled PNGs (in `src/phantombox/providers/`):
 - **`chafa.py` truecolor block art** when available (installed by default; pure wheels for Windows, macOS and Linux). The PNG pixels are fed directly to chafa via Pillow, so no ImageMagick is needed on Windows.
 - **Half-block / emoji badge fallback** when chafa or Pillow is missing, so the UI never breaks.
 
@@ -264,7 +305,8 @@ The model has a `memory` tool for short durable notes that survive across sessio
 - `/settings` changes **the current session only**, not the app-wide defaults: permission mode, read/write scope, custom auto-approve tools, internet search and thinking mode.
 - Switching sessions restores that session's own settings; new sessions start from the global defaults.
 - Session-scoped keys: `permission_mode`, `allowed_read_paths`, `allowed_write_paths`, `custom_auto_approve_tools`, `enable_internet_search`, `enable_thinking`.
+- Permission modes: **Restricted** (ask before tool runs), **Custom** (auto-run only the tools you tick), **Full Access** (runs everything — use only in a disposable project).
 
 ## Usage Guide (`/help --usage`)
 
-Type `/help --usage` in chat for a condensed, model-smart guide: choosing the right model, prompting for results, reading the tool step cards, sessions & project rules, per-session settings, shared memory, context hygiene and everyday commands.
+Type `/help --usage` in chat for a condensed, model-smart guide: choosing the right model, prompting for results, reading the tool step cards, sessions & project rules, per-session settings, shared memory, context hygiene and everyday commands. `/help` lists every slash command.
