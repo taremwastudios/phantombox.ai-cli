@@ -97,6 +97,15 @@ The following additional providers are now available via `/mcp --connect`:
 - **AkashML**: Decentralized GPU inference (`akashml`)
 - **Grok (xAI)**: Grok-2 and Grok-2 Vision (`grok`)
 - **Baidu Qianfan**: ERNIE-4.0 and Qianfan models (`qianfan`)
+- **NVIDIA NIM**: build.nvidia.com hosted open models — Llama, Nemotron, DeepSeek, Qwen (`nvidia`)
+- **Hugging Face**: Inference Providers with thousands of open models (`huggingface`)
+- **Z.ai GLM**: GLM-4 family models from Zhipu (`zglm`)
+- **MiniMax**: MiniMax-Text-01 and abab foundation models (`minimax`)
+- **DeepInfra**: Fast serverless inference for open LLMs (`deepinfra`)
+- **SiliconFlow**: SiliconCloud high-speed open-model inference (`siliconflow`)
+- **Sunbird AI**: African-language Sunflower models for Luganda, Swahili & more (`sunbird`)
+- **Fikra Code**: Kenyan AI gateway with OpenAI-compatible inference (`https://api.fikraapi.co.ke/v1`, id `fikracode`)
+- **Opassum**: OpenAI-compatible AI gateway with a live model catalog (`opassum`)
 
 ### Chat Command & Context Usage Marker
 - Run `phantombox chat` without arguments to launch directly. If a local model is running, it connects automatically; otherwise, it opens with `(no model selected)`.
