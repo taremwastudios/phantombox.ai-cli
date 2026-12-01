@@ -2627,6 +2627,8 @@ def is_server_running() -> bool:
 
 if __name__ == "__main__":
     import time
+import utils.transport
+import utils.session
     ok, msg = start_server(host="0.0.0.0")
     print(msg)
     if ok:

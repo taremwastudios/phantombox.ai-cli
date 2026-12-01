@@ -206,19 +206,28 @@ def chat(
 
 @app.command()
 def models(
+    family: str = typer.Argument(
+        None,
+        help="Optional provider family to list (e.g. qwen, llama, gemma, phi, mistral, deepseek, other)",
+    ),
     list_downloaded: bool = typer.Option(
         False, "--list", "-l", help="Show models already downloaded on this machine"
     ),
 ):
     """
-    Show available or downloaded models.
+    Show available model families or one family's pullable models.
     """
     from phantombox import models as models_mod
 
     if list_downloaded:
         models_mod.print_downloaded_models()
+        return
+
+    if family:
+        if not models_mod.print_family_models(family):
+            raise typer.Exit(code=1)
     else:
-        models_mod.print_recommended_models()    
+        models_mod.print_providers_overview()    
 
 
 @app.command()
